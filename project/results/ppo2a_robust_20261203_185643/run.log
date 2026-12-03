@@ -1,0 +1,41 @@
+[1/17] d=0, k=1.0
+/home/lydiajheeta/repos/lsy_drone_racing/.pixi/envs/tests/lib/python3.13/site-packages/jax/_src/core.py:687: RuntimeWarning: overflow encountered in cast
+  c_arg = dtypes.canonicalize_value(arg)
+/home/lydiajheeta/repos/lsy_drone_racing/project/rl/robust.py:115: UserWarning: The given NumPy array is not writable, and PyTorch does not support non-writable tensors. This means writing to this tensor will result in undefined behavior. You may want to copy the array to protect its data or make it writable before converting it to a tensor. This type of warning will be suppressed for the rest of this program. (Triggered internally at /pytorch/torch/csrc/utils/tensor_numpy.cpp:203.)
+  torch.as_tensor(np.asarray(obs), dtype=torch.float32), deterministic=True
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[2/17] d=1, k=1.0
+    laps 3/50 = 0.06 [0.02, 0.16]  t=5.47s  gates 2.22  gate=47
+[3/17] d=2, k=1.0
+    laps 0/50 = 0.00 [0.00, 0.07]  t=nans  gates 1.60  gate=50
+[4/17] d=0, k=0.99 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[5/17] d=0, k=0.97 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[6/17] d=0, k=0.95 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[7/17] d=0, k=0.9 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[8/17] d=0, k=0.8 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[9/17] d=0, k=0.7 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[10/17] d=0, k=0.6 (T_end=18.75)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.28s  gates 5.00  -
+[11/17] d=0, k=0.99 (T_end=5.3)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[12/17] d=0, k=0.97 (T_end=5.3)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[13/17] d=0, k=0.95 (T_end=5.3)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[14/17] d=0, k=0.9 (T_end=5.3)
+    laps 50/50 = 1.00 [0.93, 1.00]  t=5.27s  gates 5.00  -
+[15/17] d=0, k=0.8 (T_end=5.3)
+    laps 42/50 = 0.84 [0.71, 0.92]  t=5.26s  gates 4.66  gate=8
+[16/17] d=0, k=0.7 (T_end=5.3)
+    laps 0/50 = 0.00 [0.00, 0.07]  t=nans  gates 3.00  gate=50
+[17/17] d=0, k=0.6 (T_end=5.3)
+    laps 0/50 = 0.00 [0.00, 0.07]  t=nans  gates 3.00  gate=45;obstacle=5
+
+Wrote results/ppo2a_robust_20261203_185643/scenarios.csv
+results/ppo2a_robust_20261203_185643

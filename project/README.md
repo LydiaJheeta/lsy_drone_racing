@@ -671,3 +671,93 @@ Caveats on the 5.26 s lap time, before it goes in the report:
 * G9 uses `crash_penalty=1` against the paper's 10 and a 0.25/0.75 pad/track start mix, both
   deviations from Song et al. 2023;
 * one seed (0). No cross-seed check was run.
+
+## PPO phase 2a: statistics of G9 and robustness without domain randomization
+
+`rl/robust.py` evaluates a trained policy under the same command perturbation every MPC round
+used, via `rl.vec_perturb.VecThrustDegradeDelay` with degenerate ranges
+(`k_end_range=(k,k)`, `delay_range=(d,d)`), which reproduces `project/wrapper.py`'s
+`ThrustDegradeDelay(k_end=k, delay=d)` per world. **G9 was trained with `perturb=None`, so all of
+this is zero-shot transfer, not domain randomization.**
+
+```bash
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.eval_policy evaluate \
+    --ckpt=results/ppo1c20m_g9_20261203_173005/G9/ckpt_final.pt --seeds=50
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.robust run \
+    --ckpt=.../ckpt_final.pt --num_envs=50 --plan=sweep     # delay sweep + both k sweeps
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.robust run \
+    --ckpt=.../ckpt_final.pt --num_envs=50 --plan=mpc_grid  # the 12 cells of the MPC's expB
+```
+
+The 50 trials of a scenario are the 50 worlds of one vector env. They are independent because
+`att_level0.toml` applies `env.disturbances.action` (normal 0.001) and `.dynamics` (uniform +-0.1)
+per world; only each world's first episode is recorded, and `rollout` refuses to return a table in
+which every world produced the same episode.
+
+### G9, nominal, 50 seeds (`results/ppo2a_eval50/G9_nominal_50/`)
+
+**50/50 laps**, lap rate 1.000 with a Wilson 95% CI of **[0.929, 1.000]**, lap time
+**5.254 +- 0.191 s** (min 5.14, max 6.18), 5.00 of 5 gates every seed, no failures. 48 of the 50
+seeds land in 5.14-5.36 s; seeds 29 and 17 take 6.14 s and 6.18 s.
+
+### `T_end` has two defensible readings and they disagree
+
+`T_end` is the time over which k falls to `k_end`, and `wrapper.py` requires it to be the
+experiment's reference duration. Every MPC round used `T_end = T_traj = 18.75 s`. The policy laps
+in 5.25 s, so under the MPC's `T_end` it only ever sees `1 + (k_end-1) * 0.28`:
+
+| k_end | k at the finish, `T_end=18.75` | laps | k at the finish, `T_end=5.3` | laps |
+|---|---|---|---|---|
+| 0.95 | 0.986 | 50/50 | 0.950 | 50/50 |
+| 0.90 | 0.972 | 50/50 | 0.900 | 50/50 |
+| 0.80 | 0.944 | 50/50 | 0.800 | **42/50 = 0.84** [0.71, 0.92] |
+| 0.70 | 0.916 | 50/50 | 0.700 | **0/50** [0.00, 0.07] |
+| 0.60 | 0.888 | 50/50 | 0.600 | **0/50** [0.00, 0.07] |
+
+The left column is an artifact of the time scaling, not robustness. Everything below uses
+`T_end=5.3`; both stay in `scenarios.csv` under `t_end_mode`.
+
+### Comparison with the MPC (`results/ppo2a_robust_20261203_185643/`)
+
+| scenario | PPO G9 laps (CI), n=50 | PPO lap time | MPC default, n=20 | MPC retuned rpy_scale=30, n=20 |
+|---|---|---|---|---|
+| d=0, k=1 | **50/50 = 1.00** [0.93, 1.00] | **5.25 +- 0.19 s** | 20/20 = 1.00, 17.12 s | 20/20 = 1.00, 17.13 s |
+| d=1, k=1 | **3/50 = 0.06** [0.02, 0.16] | 5.47 +- 0.06 s | 0/20 = 0.00 | **18/20 = 0.90**, 17.13 s |
+| d=2, k=1 | **0/50 = 0.00** [0.00, 0.07] | - | 0/20 = 0.00 | **not measured** |
+| d=0, k=0.85 | **49/50 = 0.98** [0.90, 1.00] | 5.27 +- 0.02 s | 19/20 = 0.95 | not measured |
+| d=0, k=0.7 | **0/50 = 0.00** [0.00, 0.07] | - | **20/20 = 1.00** | not measured |
+| d=0, k=0.55 | **0/50 = 0.00** [0.00, 0.07] | - | **11/20 = 0.55** | not measured |
+| d=1, k=0.85/0.7/0.55 | 0/50 each | - | 0/20 / 2/20 / 0/20 | not measured |
+| d=2, k=0.85/0.7/0.55 | 0/50 each | - | 0/20 each | not measured |
+
+MPC numbers come from `results/grid_20261113_021212/expB/conditions.csv` (default weights) and
+`results/round4_20261113_152402/expF/conditions.csv` (rows `rpy=30, thrust=1`), both n=20 at
+T_traj=18.75. **Gaps on the MPC side, deliberately not filled:** expF covers only d in {0,1}, so
+`rpy_scale=30` at d=2 does not exist (round 3's expC gives 0/20 at d=2 but with the rpy and thrust
+weights scaled together, which round 4 showed is a different setting); the retuned MPC was never
+run at any k < 1; and expB predates the `T_end` fix, so its k ramp ended at 18 s of an 18.75 s lap
+(~96% of the drop).
+
+### What this measures
+
+* **Nominally perfect, brittle to delay.** 50/50 at d=0 becomes 3/50 at d=1 (one step, 20 ms) and
+  0/50 at d=2, with non-overlapping CIs.
+* **On delay the retuned MPC wins outright**: 90% at d=1 against the policy's 6%. The MPC's default
+  is 0%, so the win is entirely the `rpy_scale=30` retune - a cost-weight change. The policy's
+  equivalent would be a retraining run.
+* **On thrust loss the MPC is the more robust.** The policy holds k >= 0.85 (49/50) and dies at
+  k=0.7 (0/50); the MPC default is still 20/20 at k=0.7 and breaks at k=0.55 (11/20).
+* **The mechanism is thrust margin, measured.** G9 commands up to **0.7938 N** of the 0.8 N ceiling
+  (mean 0.4893, 34.6% of steps above 0.64 N): margin **x1.008**. The MPC's reference needs max
+  0.446 N, margin **x1.79**. The policy buys its 5.25 s lap by flying at the thrust limit, so it
+  has no headroom left for k to take. Diagnosis G predicted the MPC's reference goes infeasible at
+  k ~ 0.557 and expB measured the break at k=0.55.
+* **Every perturbed failure of the policy is a gate collision** (47/47 at d=1, 50/50 at d=2 and at
+  k=0.7), with no floor or out-of-bounds. The MPC's d>=1 failures are largely `fall`. The policy
+  keeps flying and clips a frame; the MPC drops.
+* **The policy degrades more gracefully in gates**: 2.22 of 5 passes at d=1 and 1.60 at d=2,
+  against the MPC default's 0.15 and 0.00.
+
+Hypotheses and caveats (one policy, one seed, level 0, deterministic actions, 50 worlds of one env
+rather than 50 env seeds) are in
+`results/ppo2a_robust_20261203_185643/FINDINGS.md`.

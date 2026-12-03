@@ -1,0 +1,9 @@
+{
+  "ckpt": "/home/lydiajheeta/repos/lsy_drone_racing/project/results/ppo1c20m_g9_20261203_173005/G9/ckpt_final.pt",
+  "config": "att_level0.toml",
+  "num_envs": 50,
+  "seed": 0,
+  "T_end_mpc": 18.75,
+  "T_end_lap": 5.3,
+  "trained_with_perturbation": false
+}

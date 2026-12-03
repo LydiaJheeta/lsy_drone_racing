@@ -289,3 +289,385 @@ pays after the behaviour appears cannot bootstrap the behaviour; a *potential-sh
 or alignment to the gate plane) would be the thing to test instead.
 
 So **none of G1-G5 passes gates**, and per step F of the brief no 20M-step run was started.
+
+## PPO phase 1c: initialisation along the track, and the crash penalty
+
+Phase 1b showed that with the nominal start the gate-progress reward never produces a single gate
+pass in 4M steps. Phase 1c attacks the two things that reading blamed: the +10 is unreachable from
+the pad, and the -10 makes trying expensive. New code: `init_mode`/`p_nominal` in `rl/env.py`
+(spawn along the track), `crash_penalty` in the reward, the `_nom`/`_seg` split of the training
+metrics in `rl/ppo.py`, a spawn evaluation in `rl/eval_policy.py`, and the grid in `rl/phase1c.py`.
+
+### Initial state (`init_mode`)
+
+| `init_mode` | behaviour |
+|---|---|
+| `"nominal"` (default) | every episode starts on the take-off pad: exactly phase 1a/1b |
+| `"segments"` | with probability `p_nominal` the nominal start, otherwise a spawn along the track |
+
+A segment spawn: draw `i` uniformly from the four segments (start -> `gate_sequence[0]`,
+`gate_sequence[0]` -> `gate_sequence[1]`, ... -> `gate_sequence[3]`), take the segment's midpoint,
+add `U(-0.15, 0.15)` m per axis, raise `z` to at least 0.2 m, and hover there (velocity 0, level
+attitude, `ang_vel` 0, yaw of the nominal start). `n_gates_passed` is set to `i`, so the reward,
+the two gate slots of the observation and the lap-completion test all refer to gate
+`gate_sequence[i]` - the spawned drone is in the same situation as one that flew there itself.
+
+`rl.env.set_spawn_state` writes exactly the fields a reset would have derived from the start
+position: `pos`, `vel`, `quat`, `ang_vel`, `n_gates_passed`, `last_drone_pos` (without it
+`race_core._update_target_gates` would test the line from the pad to the spawn for a gate crossing
+on the first step), and `gates_visited` / `obstacles_visited` recomputed at the spawn with
+`sensor_range`. `takeoff_pos` is deliberately **not** moved: it stays the pad, the only place where
+`race_core._disabled_drones` waives the floor limit, so a spawned drone can crash on the floor like
+any drone in flight. Autoreset runs *inside* `step`, so a world that ended in the previous step is
+already back at the pad when `step` returns; the spawn is written on top of that and the
+observation is rebuilt from the new state. Nothing outside `project/` is touched.
+
+Rejection sampling: a candidate closer than 0.25 m to an obstacle or to a gate's **collision**
+geometry is redrawn. The geometry is read off `envs/assets/gate.xml` and
+`envs/assets/obstacle.xml`: the four `col_*` boxes (a square ring, 0.4 m opening, 0.72 m outer,
+0.02 m thick) plus the `gate_stand` post below the gate, and the obstacle capsule (radius 0.015,
+from `obstacles_pos` down 1.6 m). Distances to those are exact, not a sphere approximation.
+
+**Deviation forced by the track.** On the level-0 track the midpoint of segment 1
+(gate 0 -> gate 1, midpoint `(0.775, 0.5, 0.95)`) lies **0.013 m** from the collision frame of
+gate 1, which is rotated by 2.35 rad so that its plane cuts across that segment. From there
+`U(-0.15, 0.15)` per axis **cannot** reach 0.25 m of clearance: measured over 20 000 draws, the
+best attainable is 0.182 m, i.e. the acceptance rate is exactly 0. The two rules of the brief are
+mutually unsatisfiable for that one segment. Resolution (decision taken without asking): the
+sampler draws up to 200 candidates and, if none is accepted, returns the **roomiest** of them
+instead of resampling forever or spawning on top of the frame. Measured consequence, over 200
+draws per segment:
+
+| segment | midpoint | clearance of the midpoint | clearance of the accepted spawns | 0.25 m rule |
+|---|---|---|---|---|
+| 0 (start -> gate 0) | `(-0.50, 0.50, 0.355)` | 0.544 | 0.373 - 0.643 | met |
+| 1 (gate 0 -> gate 1) | `(0.775, 0.50, 0.95)` | **0.013** | 0.148 - 0.182 | **not attainable** |
+| 2 (gate 1 -> gate 2) | `(0.025, 0.25, 0.95)` | 0.328 | 0.261 - 0.463 | met |
+| 3 (gate 2 -> gate 3) | `(-0.50, -0.50, 0.95)` | 0.235 | 0.253 - 0.395 | met |
+
+So for roughly a quarter of the segment spawns the distribution is "roomiest of 200 draws from
+midpoint + jitter", not plain "midpoint + jitter"; `SegmentSpawner.n_exhausted` counts those and
+the evaluation records every spawn's clearance in `episodes.csv`.
+
+### New flags
+
+| flag | default | meaning |
+|---|---|---|
+| `init_mode` | `"nominal"` | `"nominal"` or `"segments"` (see above) |
+| `p_nominal` | `1.0` | probability of the nominal start when `init_mode="segments"` |
+| `crash_penalty` | `10.0` | magnitude of the terminal penalty for a crash (10 = the paper's -10) |
+
+`crash_penalty` scales **only** the crash term; the finish bonus stays `R_SUCCESS = +10`. The
+defaults reproduce phase 1b bit for bit (asserted by
+`tests/test_rl_spawn.py::test_p_nominal_one_reproduces_the_phase_1b_reset`).
+
+### New columns in `progress.csv`
+
+Every episode metric is written a second and third time with the suffixes `_nom` (episodes that
+started on the pad) and `_seg` (episodes spawned along the track), plus `n_episodes_nom` /
+`n_episodes_seg`; an empty group is NaN, never 0. Two further columns, in all three groups:
+
+* `gates_gained_mean` / `gates_gained_max`: `n_gates_passed` minus the segment the episode started
+  in, i.e. the gates the policy actually flew through. **The plain `gates_mean` is not comparable
+  between the two groups**, because a segment spawn starts the counter at `i` (mean 1.5 over the
+  four segments) and would read as "1.5 gates" without passing anything.
+
+With `init_mode="nominal"` the `_seg` columns are NaN in every update and `gates_gained_* ==
+gates_*`.
+
+### The two evaluations
+
+| | what | how |
+|---|---|---|
+| eval 1 | from the nominal start, seeds 0-19 | `rl.eval_policy.evaluate`, unchanged from phase 1b |
+| eval 2 | from spawns, 20 per segment | `rl.eval_policy.evaluate_spawns` |
+
+Both are deterministic (the policy mean, no sampling) and both run through `common.run_episode`,
+so both get the authoritative replay-based failure diagnosis (`common.diagnose_termination`), not
+the training-time heuristic. Eval 2 reaches the single-world env through a new optional
+`after_reset` hook of `common.run_episode` and `rl.env.spawn_single_env`. Its spawns are drawn
+once with a fixed seed (`EVAL_SPAWN_SEED = 12345`), independent of the training seed, so every
+checkpoint is judged from identical positions; the episode seeds are `100 * segment + k`. Per
+segment it reports the share of episodes that passed their target gate, the mean gates gained, the
+number of completed laps and the failure causes of the episodes that did not pass.
+
+### The grid
+
+| cell | setting |
+|---|---|
+| base (all cells) | phase-1b G2: `gamma=0.99`, `init_logstd=-1`, `num_steps=32`; plus `ent_coef=0.001`, `gate_bonus=0` |
+| G6 | `init_mode="segments"`, `p_nominal=0.25`, `crash_penalty=10` |
+| G7 | `init_mode="segments"`, `p_nominal=0.25`, `crash_penalty=1` |
+| G8 | `init_mode="nominal"`, `crash_penalty=1` |
+
+```bash
+cd project
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.phase1c main \
+    --exp=G6,G7,G8 --total_timesteps=4000000 --seeds=20 --per_segment=20
+```
+
+Deviations from Song et al. 2023, declared for the report: `crash_penalty=1` in G7/G8 instead of
+10; `p_nominal=0.25`, i.e. a quarter of the episodes still start on the pad, instead of sampling
+the initial state along the whole reference trajectory; no initial-state buffer (spawns come from a
+fixed geometric distribution per segment, not from states the policy itself reached); the finish
+bonus unchanged at +10.
+
+Criterion for a 20M-step run (`passes_criterion` in `summary.csv`): eval 1 reaches a mean of more
+than 0.5 gates or any completed lap (`passes_nominal`), **or** at least half of all 80 spawns pass
+their target gate (`passes_spawn`). Candidates are ordered by eval 1 first (successes, then mean
+gates) and only then by eval 2.
+
+### Grid results, 2026-12-03 (`results/ppo1c_20261203_155001/`)
+
+4M steps per cell, seed 0, N=256, level 0 nominal. Machine: 8 CPUs, no GPU, nothing else of this
+project running. Full report in `results/ppo1c_20261203_155001/FINDINGS.md`.
+
+"gates gained" is `n_gates_passed` minus the segment the episode started in, averaged over the
+last 10 updates, split by start type. The plain `gates_mean` is not comparable between the groups.
+
+| cell | gates gained (nominal / segment) | laps in training | causes (tail 10) | std end | expl. var | steps/s | eval 1 (seeds 0-19) | eval 2 (80 spawns) |
+|---|---|---|---|---|---|---|---|---|
+| G6 segments, crash 10 | 0.00 / 0.00 | 0% | timeout 86%, obstacle 14% | 0.133 | 0.05 | 9 357 | 0/20, gates 0.00, 20 timeouts | 0/80 pass their gate |
+| G7 segments, crash 1 | 0.41 / 1.16 | **10.9%** | gate 68%, obstacle 21% | 0.054 | 0.91 | 7 951 | 0/20, gates 0.35, 20 gate collisions | **68/80 = 85%**, 13 laps |
+| G8 nominal, crash 1 | 0.58 / - | 0% | obstacle 54%, gate 42% | 0.048 | 1.00 | 10 230 | 0/20, gates **0.55**, 9 gate + 11 obstacle | 11/80 = 14% |
+
+Eval 2 per segment, share passing the target gate and gates gained:
+
+| segment (target gate) | G6 | G7 | G8 |
+|---|---|---|---|
+| 0 start -> gate 0 | 0/20, +0.00 | 20/20, +1.00 | 11/20, +0.55 |
+| 1 gate 0 -> gate 1 | 0/20, +0.00 | 8/20, +0.80 (12 gate collisions) | 0/20, +0.00 |
+| 2 gate 1 -> gate 2 | 0/20, +0.00 | 20/20, +1.25 | 0/20, +0.00 |
+| 3 gate 2 -> gate 3 | 0/20, +0.00 | 20/20, +1.65, **13 laps** in 3.04-3.20 s | 0/20, +0.00 |
+
+What this measures:
+
+* **the crash penalty is what blocked phase 1b, not the initialisation.** G6 spawns a quarter of
+  its episodes 0.4-0.9 m in front of the target gate and still gains 0.00 gates, converging back to
+  hovering until truncation like phase-1b G1/G3. G8 keeps the phase-1b nominal start, changes only
+  the penalty from 10 to 1, and reaches 0.58 gates gained per episode where every phase-1b cell
+  measured 0.00;
+* **both together are what produces laps.** Only G7 ever completes one: 10.9% of its training
+  episodes and 13 of the 20 segment-3 spawns;
+* **hovering stops being the optimum.** Timeouts fall from 86% (G6) to 0.2% (G7) and 0% (G8), and
+  gate/obstacle collisions take their place;
+* **the gap between spawns and the pad does not close.** G7 passes 85% of spawn gates and 0/20
+  nominal episodes, crashing into gate 0 after 1.4 s or gate 1 after 3.6 s: with p_nominal = 0.25
+  the take-off phase gets ~15 of ~52 episodes per update;
+* **segment 1 is hardest for every cell**, and is also the segment whose spawns sit 0.15-0.18 m
+  from the gate-1 frame instead of >= 0.25 m - that confound is unresolved.
+
+### The 20M run (`results/ppo1c20m_20261203_162814/`)
+
+Both G7 and G8 meet the criterion. The brief orders candidates **by eval 1 first**: 0 laps for
+both, then 0.55 (G8) against 0.35 (G7) mean gates, so the rule picks **G8**, and the 20M run was
+started with G8's setting (2 441 updates, checkpoints every 244 updates = ~2M steps, both
+evaluations at the end).
+
+**Read before trusting it:** by every measure other than eval 1's mean gates, G7 is the stronger
+cell (the only one that completes laps, 85% vs 14% on eval 2), and the eval-1 difference is one or
+two seeds wide. The brief's ordering was followed literally; re-running with G7 is one command.
+
+## PPO phase 1c, part 2: lap accounting, `spawn_mode`, and the 20M runs
+
+### Lap accounting (correction to the tables above)
+
+A **lap** now counts only when the episode started at the nominal start. An episode spawned in
+segment `i` that reaches the end of the gate sequence completed the **remaining passes** -
+`n_passes - i` of them, i.e. **5 - i** on the default track, not 4 - i, because
+`gate_order = [1,2,3,4,2]` flies gate 2 twice - and that is reported separately and never called a
+lap. Columns: `train_frac_lap_tail` (nominal episodes only), `eval_laps` (evaluation 1 only),
+`train_frac_remaining_tail_seg` and `spawn_remaining_completed` / `spawn_remaining_per_segment`.
+The old mixed rate over all episodes survives as `train_frac_success_mixed` for continuity only.
+
+`rl.phase1c.resummarize` and `rl.eval_policy.resummarize_spawns` re-derive this from the stored
+`progress.csv` / `episodes.csv` without retraining; both were applied to G6-G8 and to the G8 20M
+run.
+
+**The correction matters.** G7's "10.9% of training episodes complete a lap", reported above, was
+the *mixed* rate. Split by start type it is **0.0000 from the nominal start** (0 of 2441 updates
+had a nominal-start lap in the whole run) and **15.2% of its segment-spawn episodes completing the
+remaining passes**. Same for eval 2: G7's 13 "laps" from segment 3 are 13 episodes that completed
+the remaining 2 passes from a spawn. **No run of phase 1c has ever completed a lap from the
+take-off pad.**
+
+| run | laps (nominal only) | remaining passes completed (spawns) |
+|---|---|---|
+| G6 4M | 0 training, 0/20 eval 1 | 0/80 |
+| G7 4M | 0 training, 0/20 eval 1 | 15.2% in training; 13/80 eval 2 (all segment 3) |
+| G8 4M | 0 training, 0/20 eval 1 | (no segment episodes); 0/80 eval 2 |
+| G8 20M | 0 training, 0/20 eval 1 | (no segment episodes); 0/80 eval 2 |
+
+### `spawn_mode`: where on the segment the spawn goes
+
+| `spawn_mode` | base point of a spawn |
+|---|---|
+| `"mid"` (default) | the segment midpoint, as in G6-G8 |
+| `"uniform"` | `a + u * (b - a)` with `u ~ U(0.3, 0.7)` |
+
+The jitter (`U(-0.15, 0.15)` per axis), the `z >= 0.2` clamp and the 0.25 m rejection rule are
+unchanged. `"mid"` reproduces G6-G8 bit for bit (asserted by a test): `"uniform"` consumes its
+extra random number only in that mode, so the two do not share a stream.
+
+Acceptance rate and clearance over **10 000 candidate draws per segment** (one accepted spawn costs
+one draw at a 100% acceptance rate):
+
+| segment | `"mid"` acceptance | `"mid"` clearance (min / median / max) | `"uniform"` acceptance | `"uniform"` clearance (min / median / max) |
+|---|---|---|---|---|
+| 0 start -> gate 0 | 1.0000 | 0.351 / 0.522 / 0.642 | 0.9771 | 0.174 / 0.487 / 0.688 |
+| 1 gate 0 -> gate 1 | **0.0000** | 0.000 / 0.051 / **0.182** | **0.0000** | 0.000 / 0.058 / **0.207** |
+| 2 gate 1 -> gate 2 | 0.8063 | 0.120 / 0.333 / 0.461 | 0.7365 | 0.000 / 0.334 / 0.635 |
+| 3 gate 2 -> gate 3 | 0.5009 | 0.085 / 0.250 / 0.395 | 0.5066 | 0.016 / 0.251 / 0.476 |
+
+Minimum clearance of the spawns actually returned (300-500 `sample()` calls per segment): `"mid"`
+0.355 / 0.145 / 0.251 / 0.250, `"uniform"` 0.257 / 0.156 / 0.251 / 0.251 for segments 0-3.
+
+**`"uniform"` does not remove the segment-1 deviation**, and the measurement says why: segment 1
+runs **2.0 deg from the frame plane of gate 1 and 2.5 deg from that of gate 0**, i.e. the straight
+line between the two gate centres lies *inside* both frame planes. Along that centreline the
+clearance never exceeds 0.200 m (reached only at the two gate centres, where the point is in the
+0.4 m opening, 0.2 m from its inner edge) and is below 0.02 m over the middle half. Even with
+`u ~ U(0, 1)` the best of 200 000 draws is 0.272 m, so the rule is satisfiable there only with
+probability ~1e-5. The best-of-`max_tries` fallback therefore still applies to segment 1 in both
+modes, and segment 1 remains the one leg whose spawns sit 0.15-0.18 m from a gate frame.
+
+### G8 at 20M (`results/ppo1c20m_20261203_162814/`)
+
+2 441 updates, 20M steps, 2 066 s wall, 9 773 steps/s, checkpoints every 244 updates (~2M).
+
+| ~steps | gates gained (nominal) | max ever | laps | gate | obstacle | timeout | std | expl. var |
+|---|---|---|---|---|---|---|---|---|
+| 2M | 0.216 | 1 | 0 | 0.64 | 0.17 | 0.00 | 0.1345 | 0.946 |
+| 4M | 0.798 | 1 | 0 | 0.20 | 0.76 | 0.00 | 0.0589 | 0.994 |
+| 6M | 0.988 | 1 | 0 | 0.01 | 0.98 | 0.00 | 0.0334 | 0.998 |
+| 8M | 0.980 | 1 | 0 | 0.03 | 0.96 | 0.00 | 0.0289 | 0.998 |
+| 10M | 0.983 | 1 | 0 | 0.02 | 0.98 | 0.00 | 0.0216 | 0.999 |
+| 12M | 0.988 | 1 | 0 | 0.01 | 0.99 | 0.00 | 0.0179 | 0.999 |
+| 14M | 0.995 | 1 | 0 | 0.00 | 0.99 | 0.00 | 0.0173 | 0.999 |
+| 16M | 0.994 | 1 | 0 | 0.01 | 0.99 | 0.00 | 0.0148 | 0.999 |
+| 18M | 0.992 | 1 | 0 | 0.01 | 0.99 | 0.00 | 0.0142 | 0.999 |
+| 20M | 0.991 | 1 | 0 | 0.01 | 0.99 | 0.00 | 0.0139 | 0.999 |
+
+**It passed 2 gates in zero of 2 441 updates** (~220 000 episodes): `gates_gained_max_nom` is 1
+for the whole run. Plateau from ~6M on.
+
+Evaluation 1 on the intermediate checkpoints (20 seeds each, `G8/eval_checkpoints.csv`):
+
+| checkpoint | steps | laps | mean gates | causes |
+|---|---|---|---|---|
+| ckpt_00488 | 4.00M | 0/20 | 1.00 | obstacle 20 |
+| ckpt_00976 | 8.00M | 0/20 | 1.00 | obstacle 20 |
+| ckpt_01464 | 11.99M | 0/20 | 1.00 | obstacle 20 |
+| ckpt_01952 | 15.99M | 0/20 | 1.00 | obstacle 20 |
+| ckpt_final | 20.00M | 0/20 | 1.00 | obstacle 20 |
+
+Identical at every checkpoint: all 20 seeds pass gate 0 and hit **obstacle 1** (at
+`(1.0, 0.25, 1.55)`, the pole standing next to gate 1) after 1.80-1.88 s. No lap, so no lap time.
+Final std 0.0136, explained variance 0.9996: a deterministic policy with a critic that fits it
+perfectly, on a trajectory that ends on an obstacle.
+
+Evaluation 2 (80 spawns, `spawn_mode="mid"`, the same 80 positions as the 4M grid):
+
+| segment (target gate) | passes target | gates gained | remaining passes done | causes |
+|---|---|---|---|---|
+| 0 start -> gate 0 | 13/20 (0.65) | +0.65 | 0 | gate 7 |
+| 1 gate 0 -> gate 1 | 0/20 | +0.00 | 0 | gate 20 |
+| 2 gate 1 -> gate 2 | 0/20 | +0.00 | 0 | out_of_bounds 20 |
+| 3 gate 2 -> gate 3 | 0/20 | +0.00 | 0 | gate 10, obstacle 5, out_of_bounds 5 |
+
+16.25% overall, against 85% for the 4M G7. Training only on the pad does not transfer to the track.
+
+### G9 at 20M (`results/ppo1c20m_g9_20261203_173005/`) — the track is solved from the pad
+
+G9 = G7 (segments, `p_nominal=0.25`, `crash_penalty=1`, `ent_coef=0.001`, base G2) with
+`spawn_mode="uniform"`. 2 441 updates, 20M steps, 2 579 s wall, 7 903 steps/s.
+
+| ~steps | gates gained nominal | gates gained segment | lap rate (nominal) | remaining done (segment) | gate | obstacle | std | expl. var |
+|---|---|---|---|---|---|---|---|---|
+| 2M | 0.537 | 0.439 | 0.0000 | 0.0023 | 0.68 | 0.22 | 0.136 | 0.892 |
+| 4M | 1.413 | 0.792 | 0.0000 | 0.0050 | 0.69 | 0.30 | 0.080 | 0.901 |
+| 6M | 1.609 | 0.915 | 0.0025 | 0.0660 | 0.68 | 0.24 | 0.069 | 0.857 |
+| 8M | 1.534 | 0.894 | 0.0000 | 0.1004 | 0.71 | 0.20 | 0.077 | 0.891 |
+| 10M | 2.636 | 1.293 | 0.2088 | 0.2502 | 0.59 | 0.14 | 0.070 | 0.923 |
+| 12M | 3.671 | 2.045 | 0.5763 | 0.5439 | 0.32 | 0.07 | 0.102 | 0.968 |
+| 14M | 4.242 | 2.321 | 0.7543 | 0.6219 | 0.25 | 0.07 | 0.108 | 0.968 |
+| 16M | 4.526 | 2.814 | 0.8410 | 0.7639 | 0.16 | 0.06 | 0.103 | 0.958 |
+| 18M | 4.620 | 3.094 | 0.8754 | 0.8516 | 0.10 | 0.04 | 0.098 | 0.959 |
+| 20M | 4.788 | 3.165 | **0.9297** | 0.8837 | 0.09 | 0.02 | 0.096 | 0.969 |
+
+Evaluation 1 on the intermediate checkpoints (`G9/eval_checkpoints.csv`):
+
+| checkpoint | steps | laps | mean gates | causes |
+|---|---|---|---|---|
+| ckpt_00488 | 4.00M | 0/20 | 2.75 | gate 15, obstacle 5 |
+| ckpt_00976 | 8.00M | 0/20 | 1.75 | gate 20 |
+| ckpt_01464 | 11.99M | 15/20 | 4.35 | gate 5 |
+| ckpt_01952 | 15.99M | 19/20 | 4.95 | obstacle 1 |
+| ckpt_final | 20.00M | **20/20** | **5.00** | - |
+
+**No plateau: it is still improving at 20M.** The run is flat up to ~8M (and eval 1 even dips from
+2.75 to 1.75 gates between 4M and 8M), then takes off between 8M and 12M. Lap time over the 20
+nominal episodes: **5.26 s +- 0.21 s** (5.14-6.18 s). For reference, the attitude MPC does the same
+track in 18.75 s of reference duration at a 20/20 success rate, so this policy is ~3.6x faster -
+but see the caveats below before using that number.
+
+Evaluation 2 (the same 80 `"mid"` spawns as every other cell):
+
+| segment (target gate) | passes target | gates gained | remaining passes done | causes |
+|---|---|---|---|---|
+| 0 start -> gate 0 | 20/20 | +5.00 | 20/20 | - |
+| 1 gate 0 -> gate 1 | 15/20 | +3.00 | 15/20 | gate 5 |
+| 2 gate 1 -> gate 2 | 20/20 | +3.00 | 20/20 | - |
+| 3 gate 2 -> gate 3 | 19/20 | +1.90 | 19/20 | gate 1 |
+
+92.5% pass their target gate and 74/80 go on to finish the sequence. Segment 1 is still the weakest
+(15/20), the only segment whose spawns sit 0.15-0.18 m from a gate frame.
+
+### G8-20M vs G9-20M (`results/ppo1c_compare_20m/summary.csv`)
+
+Same base, same seed, same 20M steps, same crash penalty 1. The only differences are the
+initialisation and the spawn base point.
+
+| | G8 | G9 |
+|---|---|---|
+| `init_mode` / `p_nominal` | nominal / 1.0 | segments / 0.25 |
+| `spawn_mode` | (no spawns) | `"uniform"` |
+| gates gained per episode, nominal (tail 10) | 0.99 | **4.88** |
+| most gates ever gained from the pad | **1** (0 of 2 441 updates passed 2) | 5 |
+| lap rate in training, nominal starts | 0.0000 | **0.9616** |
+| remaining passes done, segment episodes | (none) | 0.9123 |
+| **eval 1: laps / 20 seeds** | **0/20** | **20/20** |
+| eval 1: mean gates | 1.00 | **5.00** |
+| eval 1: lap time | - | **5.26 s +- 0.21** |
+| eval 1: causes | obstacle 20 (all on obstacle 1, 1.80-1.88 s) | - |
+| eval 2: passes target gate | 13/80 = 16.3% | **74/80 = 92.5%** |
+| eval 2: remaining passes done | 0/80 | **74/80** |
+| std / explained variance at the end | 0.0136 / 0.9996 | 0.0955 / 0.9713 |
+| steps/s, wall | 9 773, 2 066 s | 7 903, 2 579 s |
+
+What this measures:
+
+* **spawning along the track is what makes the task learnable at all**, not merely a boost. G8 and
+  G9 differ only in the initialisation (and the spawn base point) and the outcome is 0/20 against
+  20/20 laps. G8 never passed two gates in ~220 000 episodes;
+* **the brief's selection rule picked the wrong cell.** G8 was chosen for the first 20M run because
+  its 4M eval 1 was 0.55 mean gates against G7's 0.35 - a one-or-two-seed difference - and it dead
+  ends at exactly one gate. The signal that mattered at 4M was eval 2 (85% vs 14%), i.e. the
+  spawn performance, not the nominal one;
+* **4M was far too short to rank the cells.** G9's eval 1 is *worse* at 8M (1.75 gates) than at 4M
+  (2.75) and only takes off after 8M. Any ranking on a 4M budget would have mis-ordered it;
+* **G9's std stays at 0.096** while G8's collapses to 0.0136. G8 converged to a single
+  deterministic trajectory that ends on an obstacle; G9 kept enough noise to keep exploring;
+* **`spawn_mode="uniform"` is not isolated from the comparison.** G9 differs from the 4M G7 in
+  two ways at once (20M instead of 4M, and `"uniform"` instead of `"mid"`), so this run does not
+  say how much of the gain is the spawn base point. A 20M G7 would settle it and was not run.
+
+Caveats on the 5.26 s lap time, before it goes in the report:
+
+* level 0 only, no perturbation, no delay, deterministic policy, 20 seeds;
+* the MPC comparison is not like-for-like: the MPC follows a fixed 18.75 s reference and its lap
+  time is that reference's duration, not a speed limit. The honest statement is "the policy flies
+  the track in 5.26 s where our MPC reference takes 18.75 s", not "RL is 3.6x better";
+* G9 uses `crash_penalty=1` against the paper's 10 and a 0.25/0.75 pad/track start mix, both
+  deviations from Song et al. 2023;
+* one seed (0). No cross-seed check was run.

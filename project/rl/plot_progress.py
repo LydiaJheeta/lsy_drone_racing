@@ -21,7 +21,8 @@ import numpy as np  # noqa: E402
 # (keys, y label, ylim); several keys in one panel are plotted as separate lines
 PANELS: list[tuple[tuple[str, ...], str, tuple[float, float] | None]] = [
     (("ep_reward_mean",), "mean episode reward", None),
-    (("gates_mean", "gates_max"), "gates passed (mean, max)", (0, 5)),
+    (("gates_mean", "gates_max", "gates_gained_mean_nom", "gates_gained_mean_seg"),
+     "gates passed (mean, max; gained per start type)", (0, 5)),
     (("frac_success",), "episodes ending in success", (0, 1)),
     (
         ("frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",

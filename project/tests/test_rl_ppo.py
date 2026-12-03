@@ -188,3 +188,88 @@ def test_gate_bonus_and_logstd_flags_reach_the_run(tmp_path: Path):
     assert float(rows[0]["policy_std"]) == pytest.approx(np.exp(-1.0), abs=0.05)
     agent = load_agent(out / "ckpt_final.pt")
     assert agent.actor_logstd.shape == (1, ACT_DIM)
+
+
+# region phase 1c: start-type split and the new flags
+
+
+def test_episode_metrics_split_by_start_type():
+    from rl.ppo import SPLIT_METRICS
+
+    def ep(gates, start_segment, success=False, timeout=False, cause=CAUSE_NONE):
+        return {"ret": 1.0, "len": 10, "gates": gates, "success": success,
+                "terminated_fail": not (success or timeout), "timeout": timeout,
+                "cause": cause, "start_segment": start_segment}
+
+    eps = [
+        ep(0, -1, cause=CAUSE_GATE),            # nominal, crashed on a gate
+        ep(2, -1, timeout=True),                # nominal, timeout
+        ep(3, 1, cause=CAUSE_OBSTACLE),         # segment, crashed on an obstacle
+        ep(5, 2, success=True),                 # segment, completed the lap
+    ]
+    m = _episode_metrics(eps)
+    assert all(k in m for k in SPLIT_METRICS)
+    assert m["n_episodes_nom"] == 2 and m["n_episodes_seg"] == 2
+    assert m["gates_mean"] == pytest.approx(2.5)
+    assert m["gates_mean_nom"] == pytest.approx(1.0)
+    assert m["gates_mean_seg"] == pytest.approx(4.0)
+    assert m["frac_success_nom"] == 0.0 and m["frac_success_seg"] == pytest.approx(0.5)
+    assert m["frac_timeout_nom"] == pytest.approx(0.5) and m["frac_timeout_seg"] == 0.0
+    assert m["frac_cause_gate_nom"] == pytest.approx(0.5)
+    assert m["frac_cause_obstacle_seg"] == pytest.approx(0.5)
+    # an empty group is NaN, not 0, so an absent start type cannot read as a measured zero
+    only_nominal = _episode_metrics([ep(1, -1)])
+    assert only_nominal["n_episodes_seg"] == 0
+    assert np.isnan(only_nominal["gates_mean_seg"])
+    assert only_nominal["gates_mean_nom"] == pytest.approx(1.0)
+
+
+def test_tracker_records_the_start_segment():
+    t = EpisodeTracker(num_envs=2, n_passes=5)
+    active = np.ones(2, dtype=bool)
+    none = np.zeros(2, dtype=bool)
+    t.update(np.zeros(2), active, none, none, np.zeros(2, dtype=int), None, np.array([-1, 2]))
+    t.update(np.zeros(2), active, np.array([True, True]), none, np.array([0, 3]), None,
+             np.array([-1, 2]))
+    eps = t.drain()
+    assert sorted(e["start_segment"] for e in eps) == [-1, 2]
+    # without the argument every episode counts as a nominal start (phase 1a/1b runs)
+    t.update(np.zeros(2), active, np.array([True, True]), none, np.array([0, 0]))
+    assert all(e["start_segment"] == -1 for e in t.drain())
+
+
+def test_phase_1c_flags_reach_the_run_and_the_split_columns(tmp_path: Path):
+    out = train(
+        out_dir=str(tmp_path / "run"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=16,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-1.0,
+        init_mode="segments", p_nominal=0.25, crash_penalty=1.0,
+    )
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["args"]["init_mode"] == "segments"
+    assert meta["args"]["p_nominal"] == 0.25 and meta["args"]["crash_penalty"] == 1.0
+    rows = list(csv.DictReader((out / "progress.csv").open()))
+    assert list(rows[0]) == METRICS
+    assert "gates_mean_seg" in rows[0] and "frac_cause_floor_nom" in rows[0]
+
+
+def test_phase_1c_defaults_keep_the_phase_1b_behaviour():
+    args = Args.create()
+    assert args.init_mode == "nominal" and args.p_nominal == 1.0 and args.crash_penalty == 10.0
+
+
+def test_gates_gained_subtracts_the_spawn_offset():
+    """A spawn in segment 2 that passes one gate has gained 1 gate, not 3."""
+    eps = [
+        {"ret": 0.0, "len": 5, "gates": 3, "success": False, "terminated_fail": True,
+         "timeout": False, "cause": CAUSE_GATE, "start_segment": 2},
+        {"ret": 0.0, "len": 5, "gates": 0, "success": False, "terminated_fail": True,
+         "timeout": False, "cause": CAUSE_GATE, "start_segment": -1},
+    ]
+    m = _episode_metrics(eps)
+    assert m["gates_mean"] == pytest.approx(1.5)
+    assert m["gates_gained_mean"] == pytest.approx(0.5)
+    assert m["gates_gained_mean_seg"] == pytest.approx(1.0)
+    assert m["gates_gained_max_seg"] == pytest.approx(1.0)
+    assert m["gates_mean_seg"] == pytest.approx(3.0)
+    # a nominal start gains exactly what it passes
+    assert m["gates_gained_mean_nom"] == pytest.approx(0.0)

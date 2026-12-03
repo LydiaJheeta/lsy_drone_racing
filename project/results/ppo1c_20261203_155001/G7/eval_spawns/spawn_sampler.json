@@ -1,0 +1,7 @@
+{
+  "seed": 12345,
+  "per_segment": 20,
+  "n_rejected": 4022,
+  "n_exhausted": 20,
+  "clearance_threshold": 0.25
+}

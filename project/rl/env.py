@@ -58,7 +58,26 @@ Truncation gets no terminal term (progress and the omega penalty still apply).
 
 `gate_bonus` (default 0.0, i.e. off = the reward of the paper) adds `gate_bonus` per gate passed
 during the step, on non-terminating steps only. Passing the last gate terminates the episode, so
-that pass is paid by `R_SUCCESS` instead.
+that pass is paid by `R_SUCCESS` instead. `crash_penalty` (default 10 = `-R_FAIL`, the value of
+the paper) is the magnitude of the terminal penalty for a crash.
+
+### Initial state (phase 1c)
+
+`init_mode="nominal"` (default) is the behaviour of phase 1b: every episode starts on the take-off
+pad. `init_mode="segments"` keeps the nominal start with probability `p_nominal` and otherwise
+spawns the drone along the track, as Song et al. 2023 do: segment `i` is drawn uniformly from the
+four segments (start -> gate_sequence[0], ..., gate_sequence[2] -> gate_sequence[3]), the position
+is a base point on that segment plus `U(-0.15, 0.15)` m per axis with `z >= 0.2` m, and the drone
+hovers (at rest, level, yaw of the nominal start). `spawn_mode` picks the base point: `"mid"`
+(default) the segment midpoint, `"uniform"` a point `a + u*(b-a)` with `u ~ U(0.3, 0.7)`. `n_gates_passed` is set to `i`, so reward, observation
+and lap completion all refer to gate `gate_sequence[i]`. A sample closer than 0.25 m to a gate's
+collision geometry or to an obstacle is rejected and redrawn. See `SegmentSpawner` for the sampler
+and `set_spawn_state` for the fields that are written (and for `takeoff_pos`, which is not).
+
+Autoreset happens *inside* `step`, so a world that ended in the previous step is already back at
+the nominal start when `step` returns; the spawn is written on top of that fresh state and the
+observation is rebuilt from it. `info["start_segment"]` reports, per world, `-1` for a nominal
+start and `i` for segment `i`, which is what splits the training metrics by start type.
 
 Two upstream details force this shape:
 
@@ -203,6 +222,287 @@ def unmap_action(cmd: np.ndarray, low: np.ndarray, high: np.ndarray) -> np.ndarr
     return np.clip(a, -1.0, 1.0)
 
 
+# region spawn along the track (phase 1c)
+
+INIT_MODES = ("nominal", "segments")
+SPAWN_MODES = ("mid", "uniform")
+N_SEGMENTS = 4  # start->seq[0], seq[0]->seq[1], seq[1]->seq[2], seq[2]->seq[3]
+SPAWN_U_RANGE = (0.3, 0.7)  # spawn_mode="uniform": base point = a + u*(b-a), u ~ U(*SPAWN_U_RANGE)
+SPAWN_JITTER = 0.15  # m; U(-SPAWN_JITTER, SPAWN_JITTER) per axis around the base point
+SPAWN_Z_MIN = 0.2  # m; a spawn is never put lower than this
+SPAWN_CLEARANCE = 0.25  # m; a spawn closer than this to an obstacle or a gate frame is resampled
+SPAWN_MAX_TRIES = 200
+
+# Gate collision geometry in the gate's LOCAL frame, read off `envs/assets/gate.xml`: the four
+# `col_*` boxes (the frame bars the drone can hit) and `gate_stand` (the post below the gate, also
+# `contype=1`). The textured panels and the ropes have `contype=0` and cannot be hit.
+# Each entry is (centre, half extent); local x is the pass direction, so the bars are 0.01 m thick.
+GATE_BOXES = (
+    ((0.0, 0.00, 0.28), (0.01, 0.36, 0.08)),  # col_top
+    ((0.0, 0.00, -0.28), (0.01, 0.36, 0.08)),  # col_bottom
+    ((0.0, -0.28, 0.00), (0.01, 0.08, 0.36)),  # col_left
+    ((0.0, 0.28, 0.00), (0.01, 0.08, 0.36)),  # col_right
+    ((0.0, 0.00, -0.86), (0.05, 0.05, 0.50)),  # gate_stand
+)
+# Obstacle (`envs/assets/obstacle.xml`): a capsule of radius 0.015 whose axis runs from the body
+# origin (= `obstacles_pos`, 1.55 m) down to 1.6 m below it.
+OBSTACLE_RADIUS = 0.015
+OBSTACLE_LENGTH = 1.6
+
+
+def quat_to_matrix_np(quat: np.ndarray) -> np.ndarray:
+    """Rotation matrices (..., 3, 3) from xyzw quaternions, in numpy.
+
+    The same formula as `_quat_to_matrix` (a test asserts the two agree); numpy because the spawn
+    rejection runs per sample outside any jit boundary.
+    """
+    q = np.asarray(quat, dtype=np.float64)
+    x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz, wx, wy, wz = x * y, x * z, y * z, w * x, w * y, w * z
+    rot = np.stack(
+        [
+            1 - 2 * (yy + zz), 2 * (xy - wz), 2 * (xz + wy),
+            2 * (xy + wz), 1 - 2 * (xx + zz), 2 * (yz - wx),
+            2 * (xz - wy), 2 * (yz + wx), 1 - 2 * (xx + yy),
+        ],
+        axis=-1,
+    )
+    return rot.reshape(*q.shape[:-1], 3, 3)
+
+
+def gate_frame_distance(p: np.ndarray, gates_pos: np.ndarray, gates_quat: np.ndarray) -> np.ndarray:
+    """Distance from one point to the collision geometry of each gate, shape (n_gates,).
+
+    Exact for the boxes of `GATE_BOXES`: the point is rotated into the gate frame and the distance
+    to an axis-aligned box is `||max(|d| - half, 0)||`.
+    """
+    rot = quat_to_matrix_np(gates_quat)  # (n_gates, 3, 3)
+    delta = np.asarray(p, dtype=np.float64) - np.asarray(gates_pos, dtype=np.float64)
+    local = np.einsum("gji,gj->gi", rot, delta)  # R^T @ (p - gate)
+    dists = [
+        np.linalg.norm(np.maximum(np.abs(local - np.asarray(c)) - np.asarray(h), 0.0), axis=-1)
+        for c, h in GATE_BOXES
+    ]
+    return np.min(np.stack(dists, axis=-1), axis=-1)
+
+
+def obstacle_distance(p: np.ndarray, obstacles_pos: np.ndarray) -> np.ndarray:
+    """Distance from one point to each obstacle pole (a vertical capsule), shape (n_obstacles,)."""
+    p = np.asarray(p, dtype=np.float64)
+    top = np.asarray(obstacles_pos, dtype=np.float64)
+    d_xy = np.linalg.norm(p[:2] - top[:, :2], axis=-1)
+    z_on_axis = np.clip(p[2], top[:, 2] - OBSTACLE_LENGTH, top[:, 2])
+    return np.maximum(np.hypot(d_xy, z_on_axis - p[2]) - OBSTACLE_RADIUS, 0.0)
+
+
+def spawn_clearance(
+    p: np.ndarray, gates_pos: np.ndarray, gates_quat: np.ndarray, obstacles_pos: np.ndarray
+) -> float:
+    """Distance from a candidate spawn to the nearest gate frame or obstacle."""
+    return float(
+        min(
+            gate_frame_distance(p, gates_pos, gates_quat).min(),
+            obstacle_distance(p, obstacles_pos).min(),
+        )
+    )
+
+
+def segment_endpoints(
+    start_pos: np.ndarray, gates_pos: np.ndarray, sequence: np.ndarray, n_segments: int = N_SEGMENTS
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Endpoints of the track segments: segment `i` ends at the target gate of step `i`.
+
+    Segment 0 runs from the nominal start to `gate_sequence[0]`, segment `i > 0` from
+    `gate_sequence[i-1]` to `gate_sequence[i]`. A drone spawned in segment `i` therefore has
+    `n_gates_passed = i` and is flying towards the same gate as a drone that got there on its own.
+    """
+    n = min(int(n_segments), len(sequence))
+    points = [np.asarray(start_pos, dtype=np.float64).reshape(3)]
+    points += [np.asarray(gates_pos[int(sequence[k])], dtype=np.float64).reshape(3) for k in range(n)]
+    return [(points[i], points[i + 1]) for i in range(n)]
+
+
+def set_spawn_state(
+    data: Any,
+    worlds: np.ndarray,
+    positions: np.ndarray,
+    n_passed: np.ndarray,
+    quat: np.ndarray,
+    sensor_range: float,
+) -> Any:
+    """Return `data` with the drone of each world in `worlds` placed at a hover spawn.
+
+    Writes everything that a fresh reset would have derived from the start position and that the
+    step function reads afterwards:
+
+    * `sim_data.states.pos/vel/quat/ang_vel`: at the spawn, at rest (hover), attitude `quat`;
+    * `n_gates_passed`: the segment index, so the reward, the observation's gate slots and the
+      lap-completion test all refer to gate `gate_sequence[i]`;
+    * `last_drone_pos`: the spawn. Otherwise `race_core._update_target_gates` would test the
+      segment from the nominal start to the spawn for a crossing on the first step and could count
+      a gate that was never flown through;
+    * `gates_visited` / `obstacles_visited`: recomputed at the spawn with `sensor_range`, exactly as
+      `race_core._reset_env_data` does, so the sensor part of the observation is consistent.
+
+    `takeoff_pos` is deliberately NOT moved. It stays the take-off pad of the nominal start, the
+    only place where `race_core._disabled_drones` waives the floor limit, so a spawned drone
+    crashes on the floor like any drone in mid-flight.
+    """
+    worlds = np.asarray(worlds, dtype=np.int64).reshape(-1)
+    if worlds.size == 0:
+        return data
+    states = data.sim_data.states
+    pos = np.asarray(states.pos).copy()
+    vel = np.asarray(states.vel).copy()
+    quat_all = np.asarray(states.quat).copy()
+    ang_vel = np.asarray(states.ang_vel).copy()
+    gates_passed = np.asarray(data.n_gates_passed).copy()
+    last_pos = np.asarray(data.last_drone_pos).copy()
+    pos[worlds, 0] = positions
+    vel[worlds, 0] = 0.0
+    ang_vel[worlds, 0] = 0.0
+    quat_all[worlds, 0] = quat
+    gates_passed[worlds, 0] = n_passed
+    last_pos[worlds, 0] = positions
+    # sensor flags at the new position, as race_core._reset_env_data computes them at a reset
+    gates_visited = np.asarray(data.gates_visited).copy()
+    obstacles_visited = np.asarray(data.obstacles_visited).copy()
+    d_gates = pos[worlds, :, None, :2] - np.asarray(data.gates_pos)[worlds, None, :, :2]
+    d_obst = pos[worlds, :, None, :2] - np.asarray(data.obstacles_pos)[worlds, None, :, :2]
+    gates_visited[worlds] = np.linalg.norm(d_gates, axis=-1) < sensor_range
+    obstacles_visited[worlds] = np.linalg.norm(d_obst, axis=-1) < sensor_range
+    sim_data = data.sim_data.replace(
+        states=states.replace(pos=pos, vel=vel, quat=quat_all, ang_vel=ang_vel)
+    )
+    return data.replace(
+        sim_data=sim_data,
+        n_gates_passed=gates_passed,
+        last_drone_pos=last_pos,
+        gates_visited=gates_visited,
+        obstacles_visited=obstacles_visited,
+    )
+
+
+def spawn_single_env(
+    env: Any, position: np.ndarray, segment: int, quat: np.ndarray, sensor_range: float
+) -> dict[str, np.ndarray]:
+    """Place the drone of a SINGLE-world racing env at a spawn and return the new observation.
+
+    For the deterministic spawn evaluation: `common.run_episode` resets the env itself, so this is
+    called through its `after_reset` hook, right after the reset and before the controller sees the
+    first observation. The observation is rebuilt with the env's own `race_core.obs`, so it is the
+    observation the policy would have got had the env started there.
+    """
+    from lsy_drone_racing.envs.race_core import obs as core_obs
+
+    core = env.unwrapped
+    core.data = set_spawn_state(
+        core.data,
+        np.array([0]),
+        np.asarray(position, dtype=np.float64)[None],
+        np.array([int(segment)]),
+        quat,
+        sensor_range,
+    )
+    return {k: np.asarray(v)[0, 0] for k, v in core_obs(core.data).items()}
+
+
+class SegmentSpawner:
+    """Draws hover spawns along the track, with rejection sampling against gates and obstacles.
+
+    One spawn: pick segment `i` uniformly, take a base point on it, add `U(-0.15, 0.15)` m per
+    axis, raise z to at least `SPAWN_Z_MIN`, and resample while the point is closer than
+    `SPAWN_CLEARANCE` to a gate frame or an obstacle. `spawn_mode` chooses the base point:
+
+    * `"mid"` (default, the phase-1c grid G6-G8): always the segment midpoint;
+    * `"uniform"`: `a + u * (b - a)` with `u ~ U(0.3, 0.7)`, i.e. the base point slides along the
+      middle 40% of the segment.
+
+    DEVIATION of `"mid"`, forced by the track (see `project/README.md`, phase 1c): on the level-0
+    track the midpoint of segment 1 (gate_sequence[0] -> gate_sequence[1]) lies 0.013 m from the
+    collision frame of gate 1, and `U(-0.15, 0.15)` per axis cannot reach 0.25 m of clearance from
+    there (measured maximum over 20 000 draws: 0.182 m). When `max_tries` draws all fail, the
+    sampler returns the ROOMIEST of them instead of resampling forever or spawning on top of the
+    frame. For that segment the `"mid"` distribution is thus "best of `max_tries`", not the plain
+    midpoint + jitter; `n_exhausted` counts how often this happened. `"uniform"` was added to
+    remove that deviation: there the rejection rule is satisfiable on every segment.
+    """
+
+    def __init__(
+        self,
+        segments: list[tuple[np.ndarray, np.ndarray]],
+        gates_pos: np.ndarray,
+        gates_quat: np.ndarray,
+        obstacles_pos: np.ndarray,
+        seed: int = 0,
+        spawn_mode: str = "mid",
+        jitter: float = SPAWN_JITTER,
+        z_min: float = SPAWN_Z_MIN,
+        clearance: float = SPAWN_CLEARANCE,
+        max_tries: int = SPAWN_MAX_TRIES,
+        u_range: tuple[float, float] = SPAWN_U_RANGE,
+    ):
+        """Store the track geometry and seed the sampler."""
+        if spawn_mode not in SPAWN_MODES:
+            raise ValueError(f"spawn_mode must be one of {SPAWN_MODES}, got {spawn_mode!r}")
+        self.segments = segments
+        self.spawn_mode = spawn_mode
+        self.u_range = (float(u_range[0]), float(u_range[1]))
+        self.midpoints = [0.5 * (a + b) for a, b in segments]
+        self.gates_pos = np.asarray(gates_pos, dtype=np.float64)
+        self.gates_quat = np.asarray(gates_quat, dtype=np.float64)
+        self.obstacles_pos = np.asarray(obstacles_pos, dtype=np.float64)
+        self.jitter, self.z_min, self.clearance = float(jitter), float(z_min), float(clearance)
+        self.max_tries = int(max_tries)
+        self.rng = np.random.default_rng(seed)
+        self.n_rejected = 0  # samples thrown away, for the record
+        self.n_exhausted = 0  # spawns that fell back on the (clamped) midpoint
+
+    @property
+    def n_segments(self) -> int:
+        """How many segments the sampler draws from."""
+        return len(self.segments)
+
+    def clearance_of(self, p: np.ndarray) -> float:
+        """Distance from `p` to the nearest gate frame or obstacle."""
+        return spawn_clearance(p, self.gates_pos, self.gates_quat, self.obstacles_pos)
+
+    def base_point(self, segment: int) -> np.ndarray:
+        """The point the jitter is added to: the midpoint, or `a + u*(b-a)` in `"uniform"` mode.
+
+        In `"uniform"` mode this consumes one random number, so the two modes do not share a
+        random stream and `"mid"` reproduces the G6-G8 runs exactly.
+        """
+        if self.spawn_mode == "mid":
+            return self.midpoints[int(segment)]
+        a, b = self.segments[int(segment)]
+        return a + self.rng.uniform(*self.u_range) * (b - a)
+
+    def sample(self, segment: int) -> np.ndarray:
+        """One accepted spawn position in `segment` (roomiest draw if none is accepted)."""
+        best, best_clearance = None, -np.inf
+        for _ in range(self.max_tries):
+            p = self.base_point(segment) + self.rng.uniform(-self.jitter, self.jitter, size=3)
+            p[2] = max(p[2], self.z_min)
+            c = self.clearance_of(p)
+            if c >= self.clearance:
+                return p
+            self.n_rejected += 1
+            if c > best_clearance:
+                best, best_clearance = p, c
+        self.n_exhausted += 1
+        return best if best is not None else self.base_point(segment)
+
+    def draw(self, n: int, p_nominal: float) -> np.ndarray:
+        """`n` segment indices, `-1` meaning "keep the nominal start" (probability `p_nominal`)."""
+        seg = self.rng.integers(0, self.n_segments, size=n)
+        return np.where(self.rng.random(n) < p_nominal, -1, seg).astype(np.int64)
+
+
+# region jax observation/reward kernels
+
+
 @jax.jit
 def _quat_to_matrix(quat: Array) -> Array:
     """Rotation matrix (row-major, (..., 9)) from an xyzw quaternion."""
@@ -282,13 +582,18 @@ def gate_progress_reward(
     dummy: Array,
     n_gates_gained: Array | float = 0.0,
     gate_bonus: Array | float = 0.0,
+    crash_penalty: Array | float = -R_FAIL,
 ) -> Array:
-    """The reward of the module docstring. All arrays are (N,) or (N, 3)."""
+    """The reward of the module docstring. All arrays are (N,) or (N, 3).
+
+    `crash_penalty` is the MAGNITUDE of the terminal penalty for a crash; the default reproduces
+    `R_FAIL = -10`, the value of the paper.
+    """
     progress = jp.linalg.norm(g_prev - p_prev, axis=-1) - jp.linalg.norm(g_prev - p_now, axis=-1)
     shaped = progress - OMEGA_COEF * jp.linalg.norm(ang_vel, axis=-1)
     shaped = shaped + gate_bonus * n_gates_gained
     success = terminated & (n_passed_now >= n_passes)
-    terminal = jp.where(success, R_SUCCESS, R_FAIL)
+    terminal = jp.where(success, R_SUCCESS, -crash_penalty)
     reward = jp.where(terminated, terminal, shaped)
     return jp.where(dummy, 0.0, reward).astype(jp.float32)  # autoreset dummy transition
 
@@ -318,9 +623,22 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         config: Any | str = CONFIG,
         seed: int = 0,
         gate_bonus: float = 0.0,
+        init_mode: str = "nominal",
+        p_nominal: float = 1.0,
+        crash_penalty: float = -R_FAIL,
+        spawn_mode: str = "mid",
         **kwargs: Any,
     ):
-        """Create the env from a project config (default `project/config/att_level0.toml`)."""
+        """Create the env from a project config (default `project/config/att_level0.toml`).
+
+        `init_mode="segments"` spawns a fraction `1 - p_nominal` of the episodes along the track
+        (see `SegmentSpawner` and `set_spawn_state`); `"nominal"`, the default, is the behaviour of
+        phase 1b. `crash_penalty` is the magnitude of the terminal penalty for a crash.
+        """
+        if init_mode not in INIT_MODES:
+            raise ValueError(f"init_mode must be one of {INIT_MODES}, got {init_mode!r}")
+        if spawn_mode not in SPAWN_MODES:
+            raise ValueError(f"spawn_mode must be one of {SPAWN_MODES}, got {spawn_mode!r}")
         cfg = load_rl_config(config) if isinstance(config, str) else config
         if cfg.env.control_mode != "attitude":
             raise ValueError(f"expected control_mode='attitude', got {cfg.env.control_mode!r}")
@@ -347,13 +665,43 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         self._last_action = jp.zeros((num_envs, ACT_DIM), dtype=jp.float32)
         self._policy_action: np.ndarray | None = None
         self.gate_bonus = float(gate_bonus)
+        self.crash_penalty = float(crash_penalty)
         self.dt = 1.0 / float(cfg.env.freq)
         # static track geometry and limits, as numpy, for `classify_termination`
         self._gates_pos = np.asarray(self.data.gates_pos[0], dtype=np.float64)
         self._obstacles_pos = np.asarray(self.data.obstacles_pos[0], dtype=np.float64)
         self._pos_low = np.asarray(self.data.pos_limit_low, dtype=np.float64).reshape(-1)[:3]
         self._pos_high = np.asarray(self.data.pos_limit_high, dtype=np.float64).reshape(-1)[:3]
-        self._takeoff_xy = np.asarray(self.data.takeoff_pos, dtype=np.float64).reshape(-1, 3)[:, :2]
+        # `data.takeoff_pos` is all zeros until the first reset (`race_core.EnvData.create`), so
+        # the pad of `classify_termination` comes from the config, not from the env data.
+        self._takeoff_xy = np.asarray(
+            [d["pos"] for d in cfg.env.track.drones], dtype=np.float64
+        )[:, :2]
+        # spawn along the track (phase 1c). `p_nominal` is meaningless in "nominal" mode: no
+        # episode is ever moved there, so it is pinned to 1.0 to keep the record honest.
+        self.init_mode = init_mode
+        self.p_nominal = 1.0 if init_mode == "nominal" else float(p_nominal)
+        self.sensor_range = float(cfg.env.sensor_range)
+        self._start_pos = np.asarray(cfg.env.track.drones[0]["pos"], dtype=np.float64)
+        # Hover attitude of a spawn: level, with the yaw of the nominal start (xyzw quaternion).
+        start_yaw = float(np.asarray(cfg.env.track.drones[0]["rpy"], dtype=np.float64)[2])
+        self._start_quat = np.array(
+            [0.0, 0.0, np.sin(0.5 * start_yaw), np.cos(0.5 * start_yaw)], dtype=np.float64
+        )
+        self.spawner = SegmentSpawner(
+            segment_endpoints(
+                self._start_pos,
+                np.asarray(self.data.gates_pos[0], dtype=np.float64),
+                np.asarray(self.data.gate_sequence, dtype=np.int64).reshape(-1),
+            ),
+            np.asarray(self.data.gates_pos[0], dtype=np.float64),
+            np.asarray(self.data.gates_quat[0], dtype=np.float64),
+            np.asarray(self.data.obstacles_pos[0], dtype=np.float64),
+            seed=seed,
+            spawn_mode=spawn_mode,
+        )
+        # -1 = the nominal start, i >= 0 = segment i; per world, for the training statistics
+        self._start_segment = np.full(num_envs, -1, dtype=np.int64)
 
     def set_policy_action(self, action: np.ndarray) -> None:
         """Record the RAW policy action (`[-1,1]^ACT_DIM`) that produced the next command.
@@ -380,6 +728,8 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         obs, info = super().reset(seed=seed, options=options)
         self._last_action = jp.zeros_like(self._last_action)
         self._policy_action = None
+        if self._respawn(np.ones(self.num_envs, dtype=bool)):
+            obs = self.dict_obs()
         return build_obs(obs, self._last_action), info
 
     def step(self, action: Array) -> tuple[Array, Array, Array, Array, dict]:
@@ -413,15 +763,55 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
             dummy,
             n_gained,
             self.gate_bonus,
+            self.crash_penalty,
         )
         cause = self._causes(p_prev, v_prev, terminated, obs["n_gates_passed"])
+        # Worlds that autoreset inside this step are back at the nominal start; move those that
+        # the init mode wants along the track and rebuild the observation from the new state. The
+        # reward of a dummy transition is 0 by construction, so it is unaffected.
+        if self._respawn(np.asarray(dummy, dtype=bool)):
+            obs = self.dict_obs()
         info = {
             **info,
             "dummy": dummy,
             "n_gates_passed": obs["n_gates_passed"],
             "cause": cause,
+            "start_segment": self._start_segment.copy(),
         }
         return build_obs(obs, self._last_action), reward, terminated, truncated, info
+
+    def _respawn(self, mask: np.ndarray) -> bool:
+        """Draw a start for every world in `mask` and write the segment spawns into `self.data`.
+
+        Returns True when at least one world was moved, i.e. when the caller has to rebuild the
+        observation. In `"nominal"` mode nothing is ever moved and this is a no-op.
+        """
+        worlds = np.flatnonzero(np.asarray(mask, dtype=bool))
+        if worlds.size == 0:
+            return False
+        if self.init_mode == "nominal":
+            self._start_segment[worlds] = -1
+            return False
+        segments = self.spawner.draw(worlds.size, self.p_nominal)
+        self._start_segment[worlds] = segments
+        moved = worlds[segments >= 0]
+        if moved.size == 0:
+            return False
+        positions = np.stack([self.spawner.sample(int(i)) for i in segments[segments >= 0]])
+        self.data = set_spawn_state(
+            self.data,
+            moved,
+            positions,
+            segments[segments >= 0],
+            self._start_quat,
+            self.sensor_range,
+        )
+        return True
+
+    @property
+    def start_segment(self) -> np.ndarray:
+        """Per world: -1 if the running episode started at the nominal start, else its segment."""
+        return self._start_segment.copy()
 
     def _causes(
         self, p_prev: Array, v_prev: Array, terminated: Array, n_passed_now: Array
@@ -475,10 +865,22 @@ def make_train_env(
     perturb: dict[str, Any] | None = None,
     device: str = "cpu",
     gate_bonus: float = 0.0,
+    init_mode: str = "nominal",
+    p_nominal: float = 1.0,
+    crash_penalty: float = -R_FAIL,
+    spawn_mode: str = "mid",
 ) -> Any:
     """Build the full training stack. `perturb=None` (phase 1) leaves the command untouched."""
     env: Any = GateProgressRaceEnv(
-        num_envs, config=config, seed=seed, device=device, gate_bonus=gate_bonus
+        num_envs,
+        config=config,
+        seed=seed,
+        device=device,
+        gate_bonus=gate_bonus,
+        init_mode=init_mode,
+        p_nominal=p_nominal,
+        crash_penalty=crash_penalty,
+        spawn_mode=spawn_mode,
     )
     env = VecJaxToNumpy(env)
     if perturb is not None:

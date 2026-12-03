@@ -8,6 +8,9 @@ Differences from `lsy_drone_racing/control/train_rl.py`, all deliberate:
 * no wandb: per-update metrics go to `progress.csv`, checkpoints to `ckpt_*.pt`;
 * `Args` defaults are the ones of `train_rl.py:47-108`, except `num_envs=256`, `num_steps=32`
   (-> `batch_size=8192`, `minibatch_size=1024`);
+* `progress.csv` repeats every episode metric per start type (`_nom` / `_seg` columns, phase 1c):
+  the mean over all episodes of an update mixes the two when `init_mode="segments"`, and the
+  comparison the brief asks for is between them;
 * the actor has 3 outputs ([roll, pitch, thrust]); yaw is always commanded 0, so
   `actor_logstd` starts at `[-1, -1, 1]` (`train_rl.py:532-534` minus the yaw entry).
 
@@ -55,6 +58,33 @@ from rl.env import (
 
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results"
 
+# episode-level columns, NaN in an update where no episode finished
+EPISODE_METRICS = [
+    "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean", "gates_max",
+    "gates_gained_mean", "gates_gained_max",
+    "frac_success", "frac_terminated_fail", "frac_timeout",
+    "frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",
+]
+# `gates_*` are the env's `n_gates_passed`, which a segment spawn starts at the segment index;
+# `gates_gained_*` subtract that offset, i.e. they count the gates the policy actually flew
+# through. For a nominal start the two are identical.
+#
+# LAP ACCOUNTING (phase 1c, step 2 of the second brief): `success`/`frac_success` means "the
+# episode reached the end of the gate sequence". That is a LAP only for an episode that started at
+# the nominal start, i.e. `frac_success_nom` is the lap rate. For an episode spawned in segment i
+# it means "completed the remaining passes" (`n_passes - i` of them, 5 - i on the default track,
+# because gate_order flies gate 2 twice), which is NOT a lap: `frac_success_seg` must be reported
+# under that name. The mixed `frac_success` over all episodes is neither and is kept only for
+# continuity with phase 1a/1b.
+
+# Phase 1c: every episode metric again, per start type. `_nom` = episodes that started at the
+# nominal take-off pad, `_seg` = episodes spawned along the track (`rl.env`, `init_mode`). With
+# `init_mode="nominal"` the `_seg` columns are empty (NaN) in every update.
+START_GROUPS = (("_nom", "nominal"), ("_seg", "segment"))
+SPLIT_METRICS = [
+    f"{k}{suffix}" for suffix, _ in START_GROUPS for k in ("n_episodes", *EPISODE_METRICS)
+]
+
 METRICS = [
     "update", "global_step", "wall_s", "sps_loop", "sps_env", "n_episodes",
     "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean", "gates_max",
@@ -62,13 +92,7 @@ METRICS = [
     "frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",
     "value_loss", "policy_loss", "entropy", "policy_std", "approx_kl", "clipfrac",
     "explained_var", "lr",
-]
-
-# episode-level columns, NaN in an update where no episode finished
-EPISODE_METRICS = [
-    "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean", "gates_max",
-    "frac_success", "frac_terminated_fail", "frac_timeout",
-    "frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",
+    *SPLIT_METRICS,
 ]
 
 
@@ -98,6 +122,11 @@ class Args:
     # phase 1b flags (see HANDOFF.md, "PPO phase 1b")
     init_logstd: float | None = None  # None -> the train_rl.py vector [-1, -1, 1]
     gate_bonus: float = 0.0  # extra reward per gate passed (0.0 = the reward of the paper)
+    # phase 1c flags (see HANDOFF.md, "PPO phase 1c")
+    init_mode: str = "nominal"  # "nominal" = always the take-off pad, "segments" = along the track
+    p_nominal: float = 1.0  # probability of the nominal start when init_mode="segments"
+    crash_penalty: float = 10.0  # magnitude of the terminal penalty for a crash (10 = the paper)
+    spawn_mode: str = "mid"  # base point of a segment spawn: "mid" or "uniform" (see rl.env)
     # filled at runtime
     batch_size: int = 0
     minibatch_size: int = 0
@@ -194,8 +223,14 @@ class EpisodeTracker:
         truncated: np.ndarray,
         n_gates: np.ndarray,
         cause: np.ndarray | None = None,
+        start_segment: np.ndarray | None = None,
     ) -> None:
-        """Accumulate one step. `active` is False for dummy (post-autoreset) transitions."""
+        """Accumulate one step. `active` is False for dummy (post-autoreset) transitions.
+
+        `start_segment` is the per-world start type of the RUNNING episode (-1 = nominal start, i =
+        segment i). The env respawns a world only on its dummy step, i.e. one step after the
+        episode ended, so on a `done` step this still describes the episode that just finished.
+        """
         self.ret += reward * active
         self.len += active
         done = (terminated | truncated) & active
@@ -212,6 +247,7 @@ class EpisodeTracker:
                 "terminated_fail": bool(terminated[w] and not success),
                 "timeout": bool(truncated[w] and not terminated[w]),
                 "cause": int(cause[w]) if cause is not None else int(CAUSE_NONE),
+                "start_segment": int(start_segment[w]) if start_segment is not None else -1,
             })
         self.ret[done] = 0.0
         self.len[done] = 0
@@ -223,11 +259,22 @@ class EpisodeTracker:
 
 
 def _episode_metrics(eps: list[dict[str, float]]) -> dict[str, float]:
-    """Aggregate finished episodes (NaN when none finished in the window)."""
+    """Aggregate finished episodes, overall and split by start type."""
+    out = _group_metrics(eps)
+    for suffix, _ in START_GROUPS:
+        nominal = suffix == "_nom"
+        group = [e for e in eps if (int(e.get("start_segment", -1)) < 0) == nominal]
+        out |= {f"{k}{suffix}": v for k, v in _group_metrics(group).items()}
+    return out
+
+
+def _group_metrics(eps: list[dict[str, float]]) -> dict[str, float]:
+    """Aggregate one group of finished episodes (NaN when the group is empty)."""
     if not eps:
         return {k: float("nan") for k in EPISODE_METRICS} | {"n_episodes": 0}
     rets = np.array([e["ret"] for e in eps])
     causes = np.array([e.get("cause", CAUSE_NONE) for e in eps])
+    gained = np.array([e["gates"] - max(int(e.get("start_segment", -1)), 0) for e in eps])
     return {
         "n_episodes": len(eps),
         "ep_reward_mean": float(rets.mean()),
@@ -235,6 +282,8 @@ def _episode_metrics(eps: list[dict[str, float]]) -> dict[str, float]:
         "ep_len_mean": float(np.mean([e["len"] for e in eps])),
         "gates_mean": float(np.mean([e["gates"] for e in eps])),
         "gates_max": float(np.max([e["gates"] for e in eps])),
+        "gates_gained_mean": float(gained.mean()),
+        "gates_gained_max": float(gained.max()),
         "frac_success": float(np.mean([e["success"] for e in eps])),
         "frac_terminated_fail": float(np.mean([e["terminated_fail"] for e in eps])),
         "frac_timeout": float(np.mean([e["timeout"] for e in eps])),
@@ -287,7 +336,8 @@ def train(
 
     envs = make_train_env(
         args.num_envs, config=args.config, seed=args.seed, device=device,
-        gate_bonus=args.gate_bonus,
+        gate_bonus=args.gate_bonus, init_mode=args.init_mode, p_nominal=args.p_nominal,
+        crash_penalty=args.crash_penalty, spawn_mode=args.spawn_mode,
     )
     n_passes = int(envs.unwrapped.n_passes)
     agent = Agent(OBS_DIM, ACT_DIM, init_logstd=args.init_logstd).to(dev)
@@ -357,6 +407,8 @@ def train(
                 reward, active, terminated, truncated,
                 np.asarray(info["n_gates_passed"], dtype=np.int64),
                 np.asarray(info["cause"], dtype=np.int64) if "cause" in info else None,
+                np.asarray(info["start_segment"], dtype=np.int64)
+                if "start_segment" in info else None,
             )
             rewards[step] = torch.as_tensor(reward, dtype=torch.float32, device=dev)
             # np.array(..) copies: jax->numpy arrays are read-only and torch would warn.
@@ -464,7 +516,9 @@ def train(
                 f"gates {row['gates_mean']:4.2f}/{row['gates_max']:3.0f} "
                 f"succ {row['frac_success']:.3f} "
                 f"fail {row['frac_terminated_fail']:.3f} to {row['frac_timeout']:.3f} "
-                f"std {row['policy_std']:.3f} ent {row['entropy']:.2f}",
+                f"| nom {row['n_episodes_nom']:4d} g+{row['gates_gained_mean_nom']:4.2f} "
+                f"seg {row['n_episodes_seg']:4d} g+{row['gates_gained_mean_seg']:4.2f} "
+                f"| std {row['policy_std']:.3f} ent {row['entropy']:.2f}",
                 flush=True,
             )
         if ckpt_every and iteration % ckpt_every == 0:

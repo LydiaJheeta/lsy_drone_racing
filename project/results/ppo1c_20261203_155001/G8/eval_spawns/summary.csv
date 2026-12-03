@@ -1,0 +1,5 @@
+segment,target_gate,n,n_passed_target,frac_passed_target,gates_from_spawn_mean,n_gates_mean,n_remaining_completed,steps_mean,causes_without_pass
+0,0,20,11,0.55,0.55,0.55,0,50.9,gate:9
+1,1,20,0,0.0,0.0,1.0,0,23.15,gate:20
+2,2,20,0,0.0,0.0,2.0,0,36.55,gate:20
+3,3,20,0,0.0,0.0,3.0,0,42.05,"gate:16, out_of_bounds:4"

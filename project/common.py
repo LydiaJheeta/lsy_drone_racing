@@ -169,13 +169,20 @@ def run_episode(
     config: ConfigDict,
     seed: int,
     keep_trace: list | None = None,
+    after_reset: Callable[[Any, dict, dict], tuple[dict, dict]] | None = None,
 ) -> EpisodeResult:
     """Run one episode like scripts/sim.py:73-108, with a fixed seed and failure diagnosis.
 
     The episode ends as soon as all gates are passed (success), on termination/truncation, or when
     the controller reports it is finished. Time is `steps / env.freq`.
+
+    `after_reset(env, obs, info) -> (obs, info)` runs between the reset and the controller, which
+    lets a caller change the initial state of the env (phase 1c spawns the drone along the track,
+    see `rl.env.spawn_single_env`). It must return the observation of the state it left behind.
     """
     obs, info = env.reset(seed=seed)
+    if after_reset is not None:
+        obs, info = after_reset(env, obs, info)
     controller = controller_cls(obs, info, config)
     n_total = int(obs["gate_sequence"].shape[0])
     steps, last_pos = 0, [float(x) for x in obs["pos"]]

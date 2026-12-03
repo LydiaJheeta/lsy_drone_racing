@@ -1,0 +1,21 @@
+stage,T_traj,condition,seed,success,n_gates,n_gates_total,steps,time_s,cause,detail,last_pos,min_z,min_z_airborne,final_z,group
+ppo1c_G8,0.0,nominal,0,False,1,5,72,1.44,obstacle,obstacle_id=1 xy_dist=0.083 (heuristic),0.926 0.212 0.683,-0.0010000000474974513,0.1619763970375061,0.6831721067428589,collision
+ppo1c_G8,0.0,nominal,1,False,1,5,72,1.44,obstacle,obstacle_id=1 xy_dist=0.066 (heuristic),0.957 0.200 0.689,-0.0010000000474974513,0.16033412516117096,0.6890159845352173,collision
+ppo1c_G8,0.0,nominal,2,False,1,5,72,1.44,obstacle,obstacle_id=1 xy_dist=0.090 (heuristic),0.919 0.211 0.685,-0.0010000000474974513,0.17161579430103302,0.6852656006813049,collision
+ppo1c_G8,0.0,nominal,3,False,1,5,73,1.46,obstacle,obstacle_id=1 xy_dist=0.056 (heuristic),0.970 0.203 0.687,-0.0010000000474974513,0.16397111117839813,0.6874738335609436,collision
+ppo1c_G8,0.0,nominal,4,False,1,5,73,1.46,obstacle,obstacle_id=1 xy_dist=0.075 (heuristic),0.928 0.230 0.699,-0.0010000000474974513,0.16788342595100403,0.6988030672073364,collision
+ppo1c_G8,0.0,nominal,5,False,0,5,66,1.32,gate,gate_id=0 dist_to_frame=0.091 (heuristic),0.567 0.339 0.719,-0.0010000000474974513,0.1641303151845932,0.7188888192176819,collision
+ppo1c_G8,0.0,nominal,6,False,1,5,71,1.42,obstacle,obstacle_id=1 xy_dist=0.070 (heuristic),0.931 0.239 0.686,-0.0010000000474974513,0.15674759447574615,0.6859079003334045,collision
+ppo1c_G8,0.0,nominal,7,False,0,5,68,1.36,gate,gate_id=0 dist_to_frame=0.060 (heuristic),0.583 0.375 0.727,-0.0010000000474974513,0.16440068185329437,0.7273828387260437,collision
+ppo1c_G8,0.0,nominal,8,False,1,5,73,1.46,obstacle,obstacle_id=1 xy_dist=0.037 (heuristic),0.972 0.226 0.683,-0.0010000000474974513,0.1581282913684845,0.6834169030189514,collision
+ppo1c_G8,0.0,nominal,9,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.052 (heuristic),0.611 0.349 0.711,-0.0010000000474974513,0.16013187170028687,0.71122807264328,collision
+ppo1c_G8,0.0,nominal,10,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.055 (heuristic),0.615 0.344 0.720,-0.0010000000474974513,0.16195137798786163,0.719572126865387,collision
+ppo1c_G8,0.0,nominal,11,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.090 (heuristic),0.594 0.315 0.714,-0.0010000000474974513,0.1686912477016449,0.7135273814201355,collision
+ppo1c_G8,0.0,nominal,12,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.071 (heuristic),0.602 0.333 0.717,-0.0010000000474974513,0.16620995104312897,0.7172313928604126,collision
+ppo1c_G8,0.0,nominal,13,False,1,5,74,1.48,obstacle,obstacle_id=1 xy_dist=0.059 (heuristic),0.955 0.211 0.689,-0.0010000000474974513,0.161957249045372,0.6887525320053101,collision
+ppo1c_G8,0.0,nominal,14,False,1,5,73,1.46,obstacle,obstacle_id=1 xy_dist=0.043 (heuristic),0.966 0.222 0.685,-0.0010000000474974513,0.16020767390727997,0.6853295564651489,collision
+ppo1c_G8,0.0,nominal,15,False,1,5,73,1.46,obstacle,obstacle_id=1 xy_dist=0.042 (heuristic),0.964 0.229 0.680,-0.0010000000474974513,0.15634877979755402,0.6803632974624634,collision
+ppo1c_G8,0.0,nominal,16,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.061 (heuristic),0.613 0.338 0.718,-0.0010000000474974513,0.1654404252767563,0.7181629538536072,collision
+ppo1c_G8,0.0,nominal,17,False,0,5,66,1.32,gate,gate_id=0 dist_to_frame=0.041 (heuristic),0.601 0.382 0.723,-0.0010000000474974513,0.1589314192533493,0.7230973243713379,collision
+ppo1c_G8,0.0,nominal,18,False,0,5,67,1.34,gate,gate_id=0 dist_to_frame=0.038 (heuristic),0.615 0.365 0.727,-0.0010000000474974513,0.1632251888513565,0.727341890335083,collision
+ppo1c_G8,0.0,nominal,19,False,1,5,72,1.44,obstacle,obstacle_id=1 xy_dist=0.062 (heuristic),0.938 0.242 0.681,-0.0010000000474974513,0.159232959151268,0.6806202530860901,collision

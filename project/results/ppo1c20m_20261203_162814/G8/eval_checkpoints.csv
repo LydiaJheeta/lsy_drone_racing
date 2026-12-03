@@ -1,0 +1,6 @@
+checkpoint,global_step,eval_laps,eval_gates_mean,eval_causes
+ckpt_00488,3997696,0,1.0,obstacle=20
+ckpt_00976,7995392,0,1.0,obstacle=20
+ckpt_01464,11993088,0,1.0,obstacle=20
+ckpt_01952,15990784,0,1.0,obstacle=20
+ckpt_final,19996672,0,1.0,obstacle=20

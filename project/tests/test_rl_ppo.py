@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,18 @@ import pytest
 import torch
 
 from rl.env import ACT_DIM, OBS_DIM
-from rl.ppo import METRICS, Agent, Args, EpisodeTracker, _save, load_agent, machine_load, train
+from rl.env import CAUSE_FLOOR, CAUSE_GATE, CAUSE_NONE, CAUSE_OBSTACLE, CAUSE_OOB
+from rl.ppo import (
+    METRICS,
+    Agent,
+    Args,
+    EpisodeTracker,
+    _episode_metrics,
+    _save,
+    load_agent,
+    machine_load,
+    train,
+)
 
 
 def test_args_defaults_and_derived_sizes():
@@ -111,3 +123,68 @@ def test_two_update_training_run(tmp_path: Path):
     agent = load_agent(out / "ckpt_final.pt")
     assert agent.obs_dim == OBS_DIM
     assert (out / "meta.json").exists()
+
+
+# region phase 1b flags and metrics
+
+
+def test_init_logstd_flag_sets_every_dimension():
+    """Default keeps the train_rl.py vector (thrust std e^1 = 2.72); the flag overrides it."""
+    default = torch.exp(Agent(OBS_DIM, ACT_DIM).actor_logstd.detach()).numpy().ravel()
+    assert np.allclose(default, [np.exp(-1), np.exp(-1), np.exp(1)], atol=1e-5)
+    tight = torch.exp(Agent(OBS_DIM, ACT_DIM, init_logstd=-1.0).actor_logstd.detach()).numpy()
+    assert np.allclose(tight.ravel(), np.exp(-1.0), atol=1e-5)
+    assert Args.create().init_logstd is None and Args.create().gate_bonus == 0.0
+
+
+def test_episode_tracker_records_the_termination_cause():
+    t = EpisodeTracker(num_envs=3, n_passes=5)
+    active = np.ones(3, dtype=bool)
+    none = np.zeros(3, dtype=bool)
+    t.update(np.zeros(3), active, none, none, np.zeros(3, dtype=int),
+             np.full(3, CAUSE_NONE))
+    t.update(
+        np.array([-10.0, -10.0, 1.0]), active,
+        np.array([True, True, False]), np.array([False, False, True]),
+        np.array([1, 2, 3]), np.array([CAUSE_GATE, CAUSE_FLOOR, CAUSE_NONE]),
+    )
+    eps = t.drain()
+    assert sorted(e["cause"] for e in eps) == sorted([CAUSE_GATE, CAUSE_FLOOR, CAUSE_NONE])
+    timeout = next(e for e in eps if e["timeout"])
+    assert timeout["cause"] == CAUSE_NONE and timeout["gates"] == 3
+
+
+def test_episode_metrics_report_cause_fractions_and_max_gates():
+    eps = [
+        {"ret": 1.0, "len": 10, "gates": 0, "success": False, "terminated_fail": True,
+         "timeout": False, "cause": CAUSE_GATE},
+        {"ret": 1.0, "len": 10, "gates": 3, "success": False, "terminated_fail": True,
+         "timeout": False, "cause": CAUSE_OBSTACLE},
+        {"ret": 1.0, "len": 10, "gates": 1, "success": False, "terminated_fail": True,
+         "timeout": False, "cause": CAUSE_OOB},
+        {"ret": 1.0, "len": 10, "gates": 2, "success": False, "terminated_fail": False,
+         "timeout": True, "cause": CAUSE_NONE},
+    ]
+    m = _episode_metrics(eps)
+    assert m["gates_max"] == 3 and m["gates_mean"] == pytest.approx(1.5)
+    assert m["frac_cause_gate"] == pytest.approx(0.25)
+    assert m["frac_cause_obstacle"] == pytest.approx(0.25)
+    assert m["frac_cause_oob"] == pytest.approx(0.25)
+    assert m["frac_cause_floor"] == 0.0
+    assert m["frac_timeout"] == pytest.approx(0.25)
+    empty = _episode_metrics([])
+    assert empty["n_episodes"] == 0 and np.isnan(empty["frac_cause_gate"])
+
+
+def test_gate_bonus_and_logstd_flags_reach_the_run(tmp_path: Path):
+    """A 1-update run with the phase-1b flags must record them in meta.json."""
+    out = train(
+        out_dir=str(tmp_path / "run"), ckpt_every=0, num_envs=2, num_steps=4, total_timesteps=8,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-1.0, gate_bonus=1.0,
+    )
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["args"]["init_logstd"] == -1.0 and meta["args"]["gate_bonus"] == 1.0
+    rows = list(csv.DictReader((out / "progress.csv").open()))
+    assert float(rows[0]["policy_std"]) == pytest.approx(np.exp(-1.0), abs=0.05)
+    agent = load_agent(out / "ckpt_final.pt")
+    assert agent.actor_logstd.shape == (1, ACT_DIM)

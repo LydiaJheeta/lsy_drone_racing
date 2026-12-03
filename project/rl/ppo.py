@@ -42,15 +42,33 @@ import torch.optim as optim
 from torch import Tensor
 from torch.distributions.normal import Normal
 
-from rl.env import ACT_DIM, OBS_DIM, make_train_env
+from rl.env import (
+    ACT_DIM,
+    CAUSE_FLOOR,
+    CAUSE_GATE,
+    CAUSE_NONE,
+    CAUSE_OBSTACLE,
+    CAUSE_OOB,
+    OBS_DIM,
+    make_train_env,
+)
 
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results"
 
 METRICS = [
     "update", "global_step", "wall_s", "sps_loop", "sps_env", "n_episodes",
-    "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean",
+    "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean", "gates_max",
     "frac_success", "frac_terminated_fail", "frac_timeout",
-    "value_loss", "policy_loss", "entropy", "approx_kl", "clipfrac", "explained_var", "lr",
+    "frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",
+    "value_loss", "policy_loss", "entropy", "policy_std", "approx_kl", "clipfrac",
+    "explained_var", "lr",
+]
+
+# episode-level columns, NaN in an update where no episode finished
+EPISODE_METRICS = [
+    "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean", "gates_max",
+    "frac_success", "frac_terminated_fail", "frac_timeout",
+    "frac_cause_gate", "frac_cause_obstacle", "frac_cause_floor", "frac_cause_oob",
 ]
 
 
@@ -77,6 +95,9 @@ class Args:
     max_grad_norm: float = 1.5
     target_kl: float | None = None
     config: str = "att_level0.toml"
+    # phase 1b flags (see HANDOFF.md, "PPO phase 1b")
+    init_logstd: float | None = None  # None -> the train_rl.py vector [-1, -1, 1]
+    gate_bonus: float = 0.0  # extra reward per gate passed (0.0 = the reward of the paper)
     # filled at runtime
     batch_size: int = 0
     minibatch_size: int = 0
@@ -111,8 +132,10 @@ def layer_init(layer: nn.Module, std: float = np.sqrt(2), bias_const: float = 0.
 class Agent(nn.Module):
     """Tanh MLP actor-critic, 2x64, as in `train_rl.py:511-553` but with 3 action dimensions."""
 
-    def __init__(self, obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM):
-        """Build the critic and the actor."""
+    def __init__(
+        self, obs_dim: int = OBS_DIM, act_dim: int = ACT_DIM, init_logstd: float | None = None
+    ):
+        """Build the critic and the actor. `init_logstd=None` keeps the `train_rl.py` vector."""
         super().__init__()
         self.obs_dim, self.act_dim = obs_dim, act_dim
         self.critic = nn.Sequential(
@@ -125,8 +148,17 @@ class Agent(nn.Module):
             layer_init(nn.Linear(64, 64)), nn.Tanh(),
             layer_init(nn.Linear(64, act_dim), std=0.01), nn.Tanh(),
         )
-        # smaller initial std for roll/pitch than for thrust
-        self.actor_logstd = nn.Parameter(torch.Tensor([[-1.0, -1.0, 1.0]]))
+        # train_rl.py starts roll/pitch at std e^-1 = 0.37 and thrust at std e^1 = 2.72 (which,
+        # on an action space of [-1, 1], means a mostly saturated thrust command). `init_logstd`
+        # overrides all dimensions with one value.
+        if init_logstd is not None:
+            logstd = torch.full((1, act_dim), float(init_logstd))
+        elif act_dim == 3:
+            logstd = torch.Tensor([[-1.0, -1.0, 1.0]])
+        else:
+            raise ValueError(f"init_logstd is required for act_dim={act_dim}")
+        self.actor_logstd = nn.Parameter(logstd)
+        self.init_logstd = init_logstd
 
     def get_value(self, x: Tensor) -> Tensor:
         """Value estimate."""
@@ -161,6 +193,7 @@ class EpisodeTracker:
         terminated: np.ndarray,
         truncated: np.ndarray,
         n_gates: np.ndarray,
+        cause: np.ndarray | None = None,
     ) -> None:
         """Accumulate one step. `active` is False for dummy (post-autoreset) transitions."""
         self.ret += reward * active
@@ -178,6 +211,7 @@ class EpisodeTracker:
                 "success": success,
                 "terminated_fail": bool(terminated[w] and not success),
                 "timeout": bool(truncated[w] and not terminated[w]),
+                "cause": int(cause[w]) if cause is not None else int(CAUSE_NONE),
             })
         self.ret[done] = 0.0
         self.len[done] = 0
@@ -191,19 +225,23 @@ class EpisodeTracker:
 def _episode_metrics(eps: list[dict[str, float]]) -> dict[str, float]:
     """Aggregate finished episodes (NaN when none finished in the window)."""
     if not eps:
-        return {k: float("nan") for k in (
-            "ep_reward_mean", "ep_reward_std", "ep_len_mean", "gates_mean",
-            "frac_success", "frac_terminated_fail", "frac_timeout")} | {"n_episodes": 0}
+        return {k: float("nan") for k in EPISODE_METRICS} | {"n_episodes": 0}
     rets = np.array([e["ret"] for e in eps])
+    causes = np.array([e.get("cause", CAUSE_NONE) for e in eps])
     return {
         "n_episodes": len(eps),
         "ep_reward_mean": float(rets.mean()),
         "ep_reward_std": float(rets.std()),
         "ep_len_mean": float(np.mean([e["len"] for e in eps])),
         "gates_mean": float(np.mean([e["gates"] for e in eps])),
+        "gates_max": float(np.max([e["gates"] for e in eps])),
         "frac_success": float(np.mean([e["success"] for e in eps])),
         "frac_terminated_fail": float(np.mean([e["terminated_fail"] for e in eps])),
         "frac_timeout": float(np.mean([e["timeout"] for e in eps])),
+        "frac_cause_gate": float(np.mean(causes == CAUSE_GATE)),
+        "frac_cause_obstacle": float(np.mean(causes == CAUSE_OBSTACLE)),
+        "frac_cause_floor": float(np.mean(causes == CAUSE_FLOOR)),
+        "frac_cause_oob": float(np.mean(causes == CAUSE_OOB)),
     }
 
 
@@ -247,9 +285,12 @@ def train(
     out.mkdir(parents=True, exist_ok=True)
     set_seeds(args.seed)
 
-    envs = make_train_env(args.num_envs, config=args.config, seed=args.seed, device=device)
+    envs = make_train_env(
+        args.num_envs, config=args.config, seed=args.seed, device=device,
+        gate_bonus=args.gate_bonus,
+    )
     n_passes = int(envs.unwrapped.n_passes)
-    agent = Agent(OBS_DIM, ACT_DIM).to(dev)
+    agent = Agent(OBS_DIM, ACT_DIM, init_logstd=args.init_logstd).to(dev)
     optimizer = optim.AdamW(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     meta = {
@@ -315,6 +356,7 @@ def train(
             tracker.update(
                 reward, active, terminated, truncated,
                 np.asarray(info["n_gates_passed"], dtype=np.int64),
+                np.asarray(info["cause"], dtype=np.int64) if "cause" in info else None,
             )
             rewards[step] = torch.as_tensor(reward, dtype=torch.float32, device=dev)
             # np.array(..) copies: jax->numpy arrays are read-only and torch would warn.
@@ -405,6 +447,7 @@ def train(
             "value_loss": float(v_loss.item()),
             "policy_loss": float(pg_loss.item()),
             "entropy": float(entropy_loss.item()),
+            "policy_std": float(torch.exp(agent.actor_logstd.detach()).mean().item()),
             "approx_kl": float(approx_kl.item()),
             "clipfrac": float(np.mean(clipfracs)),
             "explained_var": explained_var,
@@ -418,8 +461,10 @@ def train(
                 f"[{iteration:4d}/{args.num_iterations}] step {global_step:>9d} "
                 f"sps {row['sps_loop']:7.0f} (env {row['sps_env']:7.0f}) "
                 f"eps {row['n_episodes']:4d} R {row['ep_reward_mean']:+7.2f} "
-                f"gates {row['gates_mean']:4.2f} succ {row['frac_success']:.3f} "
-                f"fail {row['frac_terminated_fail']:.3f} to {row['frac_timeout']:.3f}",
+                f"gates {row['gates_mean']:4.2f}/{row['gates_max']:3.0f} "
+                f"succ {row['frac_success']:.3f} "
+                f"fail {row['frac_terminated_fail']:.3f} to {row['frac_timeout']:.3f} "
+                f"std {row['policy_std']:.3f} ent {row['entropy']:.2f}",
                 flush=True,
             )
         if ckpt_every and iteration % ckpt_every == 0:
@@ -453,7 +498,7 @@ def _save(agent: Agent, args: Args, path: Path, global_step: int) -> None:
 def load_agent(path: str | Path, device: str = "cpu") -> Agent:
     """Load a checkpoint written by `_save` into an `Agent` in eval mode."""
     ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-    agent = Agent(int(ckpt["obs_dim"]), int(ckpt["act_dim"])).to(device)
+    agent = Agent(int(ckpt["obs_dim"]), int(ckpt["act_dim"])).to(device)  # values come from the dict
     agent.load_state_dict(ckpt["state_dict"])
     agent.eval()
     return agent

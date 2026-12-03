@@ -1,0 +1,59 @@
+{
+  "timestamp": "20261119_153549",
+  "args": {
+    "seed": 0,
+    "torch_deterministic": true,
+    "total_timesteps": 4000000,
+    "learning_rate": 0.0015,
+    "num_envs": 256,
+    "num_steps": 32,
+    "anneal_lr": true,
+    "gamma": 0.99,
+    "gae_lambda": 0.97,
+    "num_minibatches": 8,
+    "update_epochs": 10,
+    "norm_adv": true,
+    "clip_coef": 0.26,
+    "clip_vloss": true,
+    "ent_coef": 0.0,
+    "vf_coef": 0.7,
+    "max_grad_norm": 1.5,
+    "target_kl": null,
+    "config": "att_level0.toml",
+    "init_logstd": -1.0,
+    "gate_bonus": 0.0,
+    "batch_size": 8192,
+    "minibatch_size": 1024,
+    "num_iterations": 488
+  },
+  "obs_dim": 41,
+  "act_dim": 3,
+  "n_passes": 5,
+  "device": "cpu",
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "torch": "2.8.0+cu128",
+  "machine_load_at_start": {
+    "loadavg": [
+      2.76,
+      4.29,
+      2.72
+    ],
+    "n_cpus": 8,
+    "torch_threads": 4,
+    "n_python_procs": 6,
+    "other_jobs": []
+  },
+  "machine_load_at_end": {
+    "loadavg": [
+      7.86,
+      7.16,
+      4.73
+    ],
+    "n_cpus": 8,
+    "torch_threads": 4,
+    "n_python_procs": 6,
+    "other_jobs": []
+  },
+  "wall_s": 493.15,
+  "global_step": 3997696
+}

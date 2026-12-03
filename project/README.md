@@ -178,3 +178,114 @@ So a crash into the floor **does** terminate the episode (`clip_floor_pos` pins 
 is below `pos_limit_low[2] = 0`), *except* directly over the take-off pad, where the drone rests at
 z = -0.001 until the 1500-step truncation. That is the one case where the eval counts a failure
 (`run_eval.failure_group` reclassifies it as `fall`) while the reward gives 0 instead of -10.
+
+## PPO phase 1b: flags, extra logging, and the G1-G5 grid
+
+The phase-1 smoke run passed no gate in 5 619 episodes (`results/ppo_smoke_20261113_155144/`).
+Phase 1b adds the knobs needed to test why, without changing the phase-1 defaults: every flag below
+defaults to the phase-1 behaviour, so `results/ppo_smoke_*` stays reproducible.
+
+### Last action in the observation = the raw policy action
+
+`VecAttitudeAction` now hands the policy's own output down to `GateProgressRaceEnv`
+(`set_policy_action`) before mapping it, and that value (clipped to `[-1,1]`, nothing else) is what
+slice 38:41 of the observation carries. Previously the observation held the **applied** command
+inverse-mapped, which in phase 1 is identical but would leak `k(t)` and the delay `d` to the actor
+once the perturbation is switched on (decision 8 of the brief). `tests/test_rl_env.py` asserts with
+`k_end=0.7, d=1` that the slice is bit-identical to the unperturbed run while the rest of the
+observation does diverge.
+
+### New flags (`rl.ppo.Args`)
+
+| flag | default | meaning |
+|---|---|---|
+| `gamma` | 0.94 | discount; 0.94 at 50 Hz is a 0.33 s horizon (`train_rl.py` value) |
+| `ent_coef` | 0.007 | entropy bonus |
+| `init_logstd` | `None` | `None` keeps the `train_rl.py` vector `[-1, -1, 1]` (thrust std `e^1 = 2.72`); a float sets every dimension |
+| `gate_bonus` | 0.0 | extra reward per gate passed during a step, on non-terminating steps. **0.0 = the reward of Song et al.**; any other value is a deviation and has to be reported as one |
+
+### New columns in `progress.csv`
+
+`gates_max` (best `n_gates_passed` of the update), `policy_std` (mean `exp(logstd)`),
+`frac_cause_gate`, `frac_cause_obstacle`, `frac_cause_floor`, `frac_cause_oob` next to the existing
+`frac_success` / `frac_timeout`, and `entropy`, `approx_kl`, `clipfrac`, `explained_var` as before.
+
+The cause of a *successful* episode and of a timeout is exact. The crash causes are a **heuristic**
+(`rl.env.classify_termination`): the env warps a disabled drone to `(-1,-1,-1)` before building the
+observation, so the position at which the episode ended is gone, and the classifier uses the
+pre-step position advanced by one step of its velocity - limits first (`floor`, `out_of_bounds`),
+then `gate` vs `obstacle` by whichever object is closer. The authoritative classification stays the
+replay in `common.diagnose_termination`, which the eval uses.
+
+`rl/plot_progress.py` draws 8 panels (reward, gates mean/max, success, termination causes, policy
+std + entropy, explained variance, KL + clip fraction, steps/s).
+
+### The grid
+
+`rl/phase1b.py` runs the cells in order, each into its own folder, and evaluates the final
+checkpoint through the MPC eval pipeline (deterministic, seeds 0-19):
+
+| cell | setting |
+|---|---|
+| G1 | `gamma=0.99`, `ent_coef=0`, `init_logstd` as is |
+| G2 | `gamma=0.99`, `ent_coef=0`, `init_logstd=-1.0` |
+| G3 | `gamma=0.995`, `ent_coef=0`, `init_logstd=-1.0` |
+| G4 | G2 + `gate_bonus=1.0` (**deviation from the paper's reward**) |
+| G5 | G2 + `num_steps=64` (longer rollouts, `batch_size=16384`) |
+
+```bash
+cd project
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.phase1b main \
+    --exp=G1,G2,G3 --total_timesteps=4000000 --seeds=20
+```
+
+It writes `results/ppo1b_<ts>/<cell>/` (`progress.csv`, `meta.json`, `ckpt_*.pt`, `curves.png`,
+`eval_final/`) plus `summary.csv` / `summary.json` with one row per cell: the tail-of-training
+gates, the cause fractions, `policy_std`, steps/s, the eval result, and a `passes_gates` flag
+(mean gates over the last 10 updates > 0.5, or any gate passed, or any eval success).
+
+### Grid results, 2026-11-19 (`results/ppo1b_20261119_152627/`)
+
+4M steps per cell, seed 0, N=256, level 0 nominal, eval of `ckpt_final.pt` deterministic over
+seeds 0-19. Machine: 8 CPUs, no GPU, load 0.7-2.8 at the start of each run, nothing else of this
+project running (the `other_jobs: ["grid"]` tag in `G1/meta.json` is a false positive: it matches
+the `grid.log` file name in the launch command, not another job).
+
+| cell | end of training (tail 10 updates) | causes (tail 10) | std end | explained var | steps/s | eval seeds 0-19 |
+|---|---|---|---|---|---|---|
+| G1 `gamma=0.99, ent=0` | gates 0.00 (max 1 ever, in 4 of 488 updates), reward +0.41, length 1458 | timeout 97% | 0.070 | 0.50 | 9 480 | 0/20, 18 timeouts at 30 s, 2 gate collisions at ~3.3 s |
+| G2 `+ init_logstd=-1` | gates 0.00 (never), reward -11.87, length 1389 | floor 100% | 0.088 | 0.98 | 8 514 | 0/20, 14 floor, 6 timeouts, final z ~0.0 |
+| G3 `gamma=0.995, init_logstd=-1` | gates 0.00 (max 1 ever, 4 updates), reward +0.50, length 1500 | timeout 100% | 0.035 | 0.97 | 9 359 | 0/20, 20 timeouts at 30.0 s, final z ~0.95 |
+
+**No cell passes gates** by the criterion of the brief (mean `n_gates_passed` > 0.5 at the end of
+training, or any completed lap): the single gate that G1 and G3 ever passed is one episode out of
+~5 800 per run. `summary.csv` reports that criterion as `passes_gates` and keeps the weaker "a gate
+was passed at least once" signal separately as `any_gate_passed`.
+
+What the three runs converge to instead:
+
+* with `ent_coef = 0` the policy std collapses (1.15 -> 0.03-0.09), i.e. the run ends almost
+  deterministic, the opposite of the smoke run where `ent_coef = 0.007` drove the std up to ~1.26;
+* G1 and G3 end up **hovering until the 30 s truncation** (episode length 1458/1500 steps, reward
+  per episode ~+0.5): truncation carries no terminal term, so "fly up, stay put" is a local optimum
+  worth ~0 while any attempt at the gate risks -10;
+* G2 ends up **descending to the floor** at 28-30 s (every episode, final z ~0.0), i.e. it takes
+  the -10 late rather than early;
+* `explained_var` is 0.97-0.98 in G2/G3, so the critic fits those returns well - the failure is in
+  what the objective rewards, not in value fitting.
+
+#### G4 and G5 (step F of the brief: run when no cell of G1-G3 passes gates)
+
+| cell | end of training (tail 10) | causes | std end | explained var | steps/s | eval |
+|---|---|---|---|---|---|---|
+| G4 = G2 + `gate_bonus=1.0` | gates 0.00 (never), reward -11.87, length 1389 | floor 100% | 0.088 | 0.98 | 9 234 | 0/20, 14 floor, 6 timeouts |
+| G5 = G2 + `num_steps=64` (244 updates x 16384) | gates 0.00 (never), reward -0.41, length 1384 | gate 13%, timeout 87% | 0.064 | 0.20 | 10 349 | 0/20, 20 timeouts |
+
+**G4 is bit-identical to G2**, and that is the result, not a bug: `gate_bonus` pays per gate passed,
+the policy never passes one, so the term is always 0 and - same seed, same reward - the run
+reproduces G2 exactly. Checked: `G4/meta.json` records `gate_bonus=1.0`, all 488 metric rows of the
+two `progress.csv` agree, and the two final checkpoints hold identical weights. A bonus that only
+pays after the behaviour appears cannot bootstrap the behaviour; a *potential-shaped* term (distance
+or alignment to the gate plane) would be the thing to test instead.
+
+So **none of G1-G5 passes gates**, and per step F of the brief no 20M-step run was started.

@@ -18,6 +18,13 @@ Stack used for training (innermost first), built by `make_train_env`:
 `[0.0854, 0.8] N`. Yaw is always commanded 0. Actions are clipped to `[-1,1]` first, because the
 PPO policy samples from a Normal whose mean is tanh-squashed but whose samples are not bounded.
 
+`VecAttitudeAction` hands the **raw policy action** down to `GateProgressRaceEnv`
+(`set_policy_action`) before mapping it, and that is what goes into the observation (slice 38:41),
+clipped to `[-1,1]` but otherwise untouched: not the applied command inverse-mapped. So the
+observation never carries information about the perturbation (`k(t)`, delay `d`), which the policy
+must not be able to read (decision 8 of the brief). In phase 1 (`perturb=None`) the two are
+identical; with a perturbation they are not.
+
 ### Observation (41 floats, fixed normalisation constants)
 
 | slice | content | scale |
@@ -29,7 +36,7 @@ PPO policy samples from a Normal whose mean is tanh-squashed but whose samples a
 | 18:21 / 24:27 | next / second-next gate centre minus `pos` | `DPOS_SCALE` |
 | 21:24 / 27:30 | that gate's pass normal (gate x-axis, signed by `gate_sequence_direction`) | 1 |
 | 30:38 | the 4 obstacles, `obstacle_pos - pos` in xy | `DPOS_SCALE` |
-| 38:41 | last action, in `[-1,1]^3` | 1 |
+| 38:41 | last raw policy action, clipped to `[-1,1]^3` (no mapping, no `k(t)`, no delay) | 1 |
 
 Gate/obstacle poses come from the **observation** (sensor values: nominal until an object has been
 within `sensor_range`), not from the internal state. On level 0 nominal == true (checked by a test),
@@ -48,6 +55,10 @@ step where the episode ends.
 the target gate advances inside the step. On a terminating step the reward is **only** the terminal
 term: `+10` if the lap was completed (`n_gates_passed == len(gate_sequence)`), `-10` otherwise.
 Truncation gets no terminal term (progress and the omega penalty still apply).
+
+`gate_bonus` (default 0.0, i.e. off = the reward of the paper) adds `gate_bonus` per gate passed
+during the step, on non-terminating steps only. Passing the last gate terminates the episode, so
+that pass is paid by `R_SUCCESS` instead.
 
 Two upstream details force this shape:
 
@@ -95,6 +106,61 @@ DPOS_SCALE = 3.0  # relative vectors to gates/obstacles
 OMEGA_COEF = 0.01
 R_SUCCESS = 10.0
 R_FAIL = -10.0
+
+# Termination cause reported per world in `info["cause"]`, for the training-time statistics.
+CAUSE_NONE, CAUSE_SUCCESS, CAUSE_GATE, CAUSE_OBSTACLE, CAUSE_FLOOR, CAUSE_OOB = range(6)
+CAUSE_NAMES = {
+    CAUSE_NONE: "none",
+    CAUSE_SUCCESS: "success",
+    CAUSE_GATE: "gate",
+    CAUSE_OBSTACLE: "obstacle",
+    CAUSE_FLOOR: "floor",
+    CAUSE_OOB: "out_of_bounds",
+}
+PAD_HALF_WIDTH = 0.02  # race_core.py:859-861, the take-off pad exemption of the floor limit
+
+
+def classify_termination(
+    p_end: np.ndarray,
+    terminated: np.ndarray,
+    n_passed_now: np.ndarray,
+    n_passes: int,
+    pos_low: np.ndarray,
+    pos_high: np.ndarray,
+    takeoff_xy: np.ndarray,
+    gates_pos: np.ndarray,
+    obstacles_pos: np.ndarray,
+) -> np.ndarray:
+    """Per-world termination cause (`CAUSE_*`) for the training statistics.
+
+    `success` is exact (`n_gates_passed >= n_passes`). The rest is a **heuristic**: the env warps a
+    disabled drone to `(-1,-1,-1)` before the observation is built (`race_core.py:557`), so the
+    position at which the episode ended is not observable any more and `p_end` is the pre-step
+    position advanced by one step of its velocity. Limits first (`floor`, `out_of_bounds`), then
+    `gate` vs `obstacle` by whichever object is closer. The eval (`common.diagnose_termination`)
+    replays the step and is authoritative; these fractions are only a training-time signal.
+    """
+    cause = np.full(terminated.shape, CAUSE_NONE, dtype=np.int8)
+    if not terminated.any():
+        return cause
+    success = terminated & (np.asarray(n_passed_now) >= n_passes)
+    cause[success] = CAUSE_SUCCESS
+    crashed = terminated & ~success
+    if not crashed.any():
+        return cause
+    off_pad = np.any(np.abs(p_end[:, :2] - takeoff_xy) > PAD_HALF_WIDTH, axis=-1)
+    floor = (p_end[:, 2] < pos_low[2]) & off_pad
+    oob = np.any(p_end > pos_high, axis=-1)
+    oob |= np.any(p_end[:, :2] < pos_low[:2], axis=-1) & off_pad
+    d_gate = np.linalg.norm(p_end[:, None, :] - gates_pos[None], axis=-1).min(axis=-1)
+    d_obst = np.linalg.norm(
+        p_end[:, None, :2] - obstacles_pos[None, :, :2], axis=-1
+    ).min(axis=-1)
+    collision = np.where(d_gate <= d_obst, CAUSE_GATE, CAUSE_OBSTACLE)
+    cause[crashed] = np.where(
+        floor[crashed], CAUSE_FLOOR, np.where(oob[crashed], CAUSE_OOB, collision[crashed])
+    )
+    return cause
 
 
 def attitude_limits(config: Any) -> tuple[np.ndarray, np.ndarray]:
@@ -214,10 +280,13 @@ def gate_progress_reward(
     n_passed_now: Array,
     n_passes: Array,
     dummy: Array,
+    n_gates_gained: Array | float = 0.0,
+    gate_bonus: Array | float = 0.0,
 ) -> Array:
     """The reward of the module docstring. All arrays are (N,) or (N, 3)."""
     progress = jp.linalg.norm(g_prev - p_prev, axis=-1) - jp.linalg.norm(g_prev - p_now, axis=-1)
     shaped = progress - OMEGA_COEF * jp.linalg.norm(ang_vel, axis=-1)
+    shaped = shaped + gate_bonus * n_gates_gained
     success = terminated & (n_passed_now >= n_passes)
     terminal = jp.where(success, R_SUCCESS, R_FAIL)
     reward = jp.where(terminated, terminal, shaped)
@@ -243,7 +312,14 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
     policy's 3 values into that command.
     """
 
-    def __init__(self, num_envs: int, config: Any | str = CONFIG, seed: int = 0, **kwargs: Any):
+    def __init__(
+        self,
+        num_envs: int,
+        config: Any | str = CONFIG,
+        seed: int = 0,
+        gate_bonus: float = 0.0,
+        **kwargs: Any,
+    ):
         """Create the env from a project config (default `project/config/att_level0.toml`)."""
         cfg = load_rl_config(config) if isinstance(config, str) else config
         if cfg.env.control_mode != "attitude":
@@ -269,6 +345,25 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         self.single_action_space = spaces.Box(self.att_low, self.att_high, dtype=np.float32)
         self.action_space = batch_space(self.single_action_space, num_envs)
         self._last_action = jp.zeros((num_envs, ACT_DIM), dtype=jp.float32)
+        self._policy_action: np.ndarray | None = None
+        self.gate_bonus = float(gate_bonus)
+        self.dt = 1.0 / float(cfg.env.freq)
+        # static track geometry and limits, as numpy, for `classify_termination`
+        self._gates_pos = np.asarray(self.data.gates_pos[0], dtype=np.float64)
+        self._obstacles_pos = np.asarray(self.data.obstacles_pos[0], dtype=np.float64)
+        self._pos_low = np.asarray(self.data.pos_limit_low, dtype=np.float64).reshape(-1)[:3]
+        self._pos_high = np.asarray(self.data.pos_limit_high, dtype=np.float64).reshape(-1)[:3]
+        self._takeoff_xy = np.asarray(self.data.takeoff_pos, dtype=np.float64).reshape(-1, 3)[:, :2]
+
+    def set_policy_action(self, action: np.ndarray) -> None:
+        """Record the RAW policy action (`[-1,1]^ACT_DIM`) that produced the next command.
+
+        `VecAttitudeAction` calls this before mapping; the value lands in the observation unchanged
+        except for the clip, so the policy cannot read the perturbation off its own last action.
+        """
+        self._policy_action = np.clip(
+            np.asarray(action, dtype=np.float32), -1.0, 1.0
+        ).reshape(self.num_envs, ACT_DIM)
 
     def dict_obs(self) -> dict[str, Array]:
         """The upstream dict observation for the current state, batched as (N, ...).
@@ -284,6 +379,7 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         """Reset all worlds and return the flat observation."""
         obs, info = super().reset(seed=seed, options=options)
         self._last_action = jp.zeros_like(self._last_action)
+        self._policy_action = None
         return build_obs(obs, self._last_action), info
 
     def step(self, action: Array) -> tuple[Array, Array, Array, Array, dict]:
@@ -291,12 +387,21 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
         data = self.data  # state at the START of the step
         dummy = data.marked_for_reset  # (N,) worlds that autoreset inside this step
         p_prev = data.sim_data.states.pos[:, 0]
+        v_prev = data.sim_data.states.vel[:, 0]
+        n_passed_prev = data.n_gates_passed[:, 0]
         g_prev = target_gate_pos(
-            data.gates_pos, data.gate_sequence, data.gate_sequence_direction, data.n_gates_passed[:, 0]
+            data.gates_pos, data.gate_sequence, data.gate_sequence_direction, n_passed_prev
         )
         obs, _, terminated, truncated, info = super().step(action)
-        last_action = unmap_action(np.asarray(action), self.att_low, self.att_high)
+        # The last action in the observation is the RAW policy action when one was handed down by
+        # `VecAttitudeAction`; stepping this env directly with a 4D command falls back to the
+        # inverse mapping of that command (used by the tests and by any non-policy caller).
+        if self._policy_action is not None:
+            last_action = self._policy_action
+        else:
+            last_action = unmap_action(np.asarray(action), self.att_low, self.att_high)
         self._last_action = jp.where(dummy[:, None], 0.0, jp.asarray(last_action))
+        n_gained = jp.where(dummy, 0, obs["n_gates_passed"] - n_passed_prev)
         reward = gate_progress_reward(
             p_prev,
             obs["pos"],
@@ -306,9 +411,39 @@ class GateProgressRaceEnv(VecDroneRaceEnv):
             obs["n_gates_passed"],
             self.n_passes,
             dummy,
+            n_gained,
+            self.gate_bonus,
         )
-        info = {**info, "dummy": dummy, "n_gates_passed": obs["n_gates_passed"]}
+        cause = self._causes(p_prev, v_prev, terminated, obs["n_gates_passed"])
+        info = {
+            **info,
+            "dummy": dummy,
+            "n_gates_passed": obs["n_gates_passed"],
+            "cause": cause,
+        }
         return build_obs(obs, self._last_action), reward, terminated, truncated, info
+
+    def _causes(
+        self, p_prev: Array, v_prev: Array, terminated: Array, n_passed_now: Array
+    ) -> np.ndarray:
+        """Termination cause per world; only converts jax -> numpy when a world terminated."""
+        term = np.asarray(terminated, dtype=bool)
+        if not term.any():
+            return np.full(term.shape, CAUSE_NONE, dtype=np.int8)
+        p_end = np.asarray(p_prev, dtype=np.float64) + self.dt * np.asarray(
+            v_prev, dtype=np.float64
+        )
+        return classify_termination(
+            p_end,
+            term,
+            np.asarray(n_passed_now),
+            self.n_passes,
+            self._pos_low,
+            self._pos_high,
+            self._takeoff_xy,
+            self._gates_pos,
+            self._obstacles_pos,
+        )
 
 
 class VecAttitudeAction(VectorWrapper):
@@ -326,7 +461,10 @@ class VecAttitudeAction(VectorWrapper):
         self.action_space = batch_space(self.single_action_space, self.num_envs)
 
     def step(self, actions: np.ndarray) -> tuple[Any, Any, Any, Any, dict]:
-        """Map the policy action and step the wrapped env."""
+        """Record the raw policy action, map it, and step the wrapped env."""
+        setter = getattr(self.env.unwrapped, "set_policy_action", None)
+        if setter is not None:
+            setter(actions)
         return self.env.step(map_action(actions, self.att_low, self.att_high))
 
 
@@ -336,9 +474,12 @@ def make_train_env(
     seed: int = 0,
     perturb: dict[str, Any] | None = None,
     device: str = "cpu",
+    gate_bonus: float = 0.0,
 ) -> Any:
     """Build the full training stack. `perturb=None` (phase 1) leaves the command untouched."""
-    env: Any = GateProgressRaceEnv(num_envs, config=config, seed=seed, device=device)
+    env: Any = GateProgressRaceEnv(
+        num_envs, config=config, seed=seed, device=device, gate_bonus=gate_bonus
+    )
     env = VecJaxToNumpy(env)
     if perturb is not None:
         from rl.vec_perturb import VecThrustDegradeDelay

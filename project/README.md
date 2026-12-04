@@ -761,3 +761,112 @@ run at any k < 1; and expB predates the `T_end` fix, so its k ramp ended at 18 s
 Hypotheses and caveats (one policy, one seed, level 0, deterministic actions, 50 worlds of one env
 rather than 50 env seeds) are in
 `results/ppo2a_robust_20261203_185643/FINDINGS.md`.
+
+## PPO phase 2b: domain randomization (set up 2026-12-04, not yet run)
+
+Phase 2a measured G9 *as trained* (`perturb=None`) and left one hypothesis open: that training
+**with** the perturbation would recover the delay and thrust-loss cells. Phase 2b tests it. The
+code is in place and tested; nothing has been run yet beyond smoke tests.
+
+### Domain randomization
+
+`rl.vec_perturb.VecThrustDegradeDelay` draws all three quantities **per episode and per world**,
+independently, at `reset()` and again at each world's autoreset (`info["dummy"]`):
+
+| quantity | distribution |
+|---|---|
+| `d` command delay | uniform over {0, 1, 2} env steps (`delay_range=(0, 2)`, inclusive) |
+| `k_end` | `U(0.6, 1.0)` |
+| `T_end` ramp duration | `U(4, 8)` s |
+
+The semantics are unchanged (delay, then `thrust *= k(t)`, then clip, on the **command** only).
+The new part is `T_end`: it used to be one fixed value for a whole run. The constructor now takes
+**exactly one** of `T_end=<float>` (evaluation: one value for every world and episode, as
+`wrapper.py` requires) and `T_end_range=(lo, hi)` (training: a draw per episode); passing neither
+or both is a `ValueError`. `vec_perturb.DR` is the table above as a dict.
+
+```python
+make_train_env(..., perturb={**DR, "seed": 1234})       # randomized
+make_train_env(..., perturb=None)                       # phase 1, G1-G9
+```
+
+In `rl.ppo`, `Args.dr` is **False by default** and `perturb_of(args)` then returns `None`, so no
+wrapper is built at all and the phase-1 runs reproduce unchanged - asserted by
+`test_a_run_without_dr_is_reproducible_step_for_step` (two runs compared row by row and weight by
+weight) and `test_the_dr_flag_is_what_puts_the_wrapper_in_the_training_stack`. The DR stream has
+its own seed (`seed + 10000`), so it is not tied to the env/torch seed.
+
+`train(init_from=<ckpt>)` is the warm start: `load_into` loads the actor, the critic and
+`actor_logstd` from a finished checkpoint. The optimizer state is not in the checkpoint and is not
+restored, and `global_step` restarts at 0, so the LR annealing covers the new budget.
+
+### The ramp is not synchronized with the lap (accepted)
+
+With `init_mode="segments"` the ramp starts at the episode's reset, and 75% of training episodes
+start part-way along the track, so "k = 0.8" reaches the policy at an arbitrary point of the track;
+`T_end ~ U(4, 8) s` is also not the 5.25 s lap time, so some episodes reach `k_end` before the lap
+ends and others never do. Both are deliberate - the policy should be robust to a thrust loss it
+cannot time against the track - but it means the final evaluation (every episode from the pad,
+`T_end` = the policy's own lap time) is still out of distribution in that respect, so a gain there
+is not an artifact of having trained on exactly that schedule. See
+`results/ppo2b_20261204_003153/FINDINGS.md`.
+
+### The runs, the grid and `T_end`
+
+`rl/phase2b.py` drives five stages; `rl/run_phase2b.sh` runs them sequentially, each in its own
+process, with one log file.
+
+| stage | what |
+|---|---|
+| a | **G10**: the G9 cell + DR, from scratch, 30M steps, a checkpoint every 244 updates (~2M steps) |
+| b | **G11**: the same, warm-started from the G9 20M checkpoint, 10M steps |
+| | in both, at every ~4M steps: nominal (seeds 0-19), d=1 (20 worlds), k_end=0.7 (20 worlds) |
+| c | the final grid for G10 and G11, 50 worlds a cell |
+| d | the MPC on the same grid, default weights and `rpy_weight_scale=30`, 50 seeds a cell |
+| e | `summary.csv` over everything |
+
+The grid is phase 2a's `mpc_grid`, i.e. the MPC's own expB cells, so the rows line up:
+`d` in {0, 1, 2} x `k_end` in {1.0, 0.85, 0.7, 0.55}, **d=2 in every column** (the phase-2a sweep
+only had d=2 at k=1). Stage d fills the two gaps phase 2a listed and did not run: the retuned MPC
+at d=2, and the retuned MPC at any k < 1.
+
+`T_end` per cell: a **policy** cell uses that policy's own measured mean nominal lap time
+(re-measured per policy and per intermediate checkpoint, rather than hard-coding G9's 5.3 s); an
+**MPC** cell uses `T_traj = 18.75 s` as every MPC round did (its measured lap is 17.12 s, so it
+finishes at ~91% of the ramp; `--t_end=lap` runs it at 17.12 s instead). A cell with
+`k_end = 1.0` has no ramp, so its `t_end_mode` is `n/a`.
+
+### Thrust demand
+
+Every episode records the thrust the controller **asks for** - the mapped command at index 3,
+before `k(t)` and before the clip - as `thrust_cmd_max`, `thrust_cmd_mean` and the share of steps
+above `THRUST_HI = 0.64 N` (80% of the 0.8 N ceiling). `rl.robust.thrust_metrics` is the one
+definition, used for the policy and for the MPC, so the columns compare. A smoke run shows the
+**max does not discriminate**: the MPC also commands 0.79999960 N (it runs bang-bang). Phase 2a's
+0.446 N is what the MPC's *reference trajectory* requires, not what the solver commands. The
+discriminating number is the share above 0.64 N: **0.8% for the MPC against 34.5% for G9** at
+d=0, k=1.
+
+`scenarios.csv`/`conditions.csv` also carry `n_distinct`, the number of distinct `(steps, gates)`
+outcomes among the n trials. `rollout`'s `check_distinct` guard (which refuses a table where every
+world produced the same episode) now runs on the nominal cell only: it is there to catch shared
+per-world disturbances, and in a degraded cell every trial can legitimately fail in the same step,
+which must not abort a multi-hour run.
+
+### Running it
+
+```bash
+cd ~/repos/lsy_drone_racing/project
+setsid nohup bash rl/run_phase2b.sh results/ppo2b_20261204_003153 > /dev/null 2>&1 &
+
+tail -f results/ppo2b_20261204_003153/run.log
+env -u PYTHONPATH pixi run -e tests --frozen python -m rl.phase2b status \
+    --out_dir=results/ppo2b_20261204_003153
+```
+
+A single stage can be re-run on its own, e.g.
+`bash rl/run_phase2b.sh results/ppo2b_20261204_003153 d`, or through the module's own entry points
+(`train_and_evaluate`, `eval_progress`, `policy_grid`, `final_policies`, `mpc_grid`, `final_mpc`,
+`summary`). `policy_grid` takes `--extra='G9=results/.../ckpt_final.pt'` to put an older policy on
+exactly the same grid. The acados solver prints `QP solver returned error status 3` on every
+infeasible step of stage d; that is the MPC failing under the perturbation, not the script failing.

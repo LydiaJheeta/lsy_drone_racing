@@ -26,6 +26,15 @@ laps in ~5.3 s instead of 18.75 s, so the two readings of "the same k scenario" 
 
 Both are reported. Neither alone is "the" answer, and the gap between them is the point.
 
+### Thrust demand
+
+Every episode also records the thrust the controller ASKS for - the mapped policy action at index
+3, before `k(t)` and before the clip - as `thrust_cmd_max`, `thrust_cmd_mean` and the share of
+steps above `THRUST_HI = 0.64 N` (80% of the 0.8 N ceiling). `thrust_metrics` is the single
+definition, used here and for the MPC in `rl.phase2b`, so the two controllers' columns compare.
+Per scenario the mean and the share are weighted by the number of commanded steps, and the max is
+over all steps of all episodes.
+
 ### Trials
 
 One vector env with `num_envs` worlds gives `num_envs` trials in parallel. The worlds differ
@@ -53,13 +62,37 @@ FREQ = 50.0
 T_END_MPC = 18.75  # T_traj of every MPC round
 T_END_LAP = 5.3  # measured G9 lap time, 5.26 s rounded to the wrapper's resolution
 MAX_STEPS = 1600  # truncation is 1500 steps, so every episode ends inside this
+THRUST_HI = 0.64  # N; 80% of the 0.8 N ceiling. Share of steps above it = how close to the limit.
 
 FIELDS = (
     "scenario", "delay", "k_end", "T_end", "t_end_mode", "n",
     "laps", "lap_rate", "ci_low", "ci_high",
     "lap_time_mean_s", "lap_time_std_s", "lap_time_min_s", "lap_time_max_s",
-    "gates_mean", "causes",
+    "gates_mean", "causes", "n_distinct",
+    # thrust the policy ASKS for (the mapped command, before k(t) and before the clip), so it is
+    # comparable with the MPC's `thrust_cmd_*` of round 3/4 and with the 0.8 N ceiling.
+    "thrust_cmd_max", "thrust_cmd_mean", "thrust_above_hi_pct", "thrust_hi_N",
 )
+EPISODE_THRUST_FIELDS = ("n_cmd_steps", "thrust_cmd_max", "thrust_cmd_mean", "thrust_above_hi_pct")
+
+
+def thrust_metrics(thrust: Any) -> dict[str, Any]:
+    """One episode's thrust demand from its sequence of COMMANDED total thrusts (N).
+
+    The same definition is used for the policy (the mapped action, before `k(t)` and before the
+    clip) and for the MPC (`round3.recording_factory`'s commands), so the two columns compare.
+    """
+    a = np.asarray(thrust, dtype=np.float64).ravel()
+    if a.size == 0:
+        nan = float("nan")
+        return {"n_cmd_steps": 0, "thrust_cmd_max": nan, "thrust_cmd_mean": nan,
+                "thrust_above_hi_pct": nan}
+    return {
+        "n_cmd_steps": int(a.size),
+        "thrust_cmd_max": float(a.max()),
+        "thrust_cmd_mean": float(a.mean()),
+        "thrust_above_hi_pct": float(100.0 * (a > THRUST_HI).mean()),
+    }
 
 
 def wilson(k: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
@@ -95,8 +128,9 @@ def rollout(
     """Run one episode per world under a fixed `(delay, k_end, T_end)` and return the episodes."""
     import torch
 
-    from rl.env import CAUSE_NAMES, make_train_env
+    from rl.env import CAUSE_NAMES, make_train_env, map_action
     from rl.ppo import Agent, load_agent  # noqa: F401  (Agent re-exported for callers)
+    from rl.vec_perturb import THRUST_IDX
 
     perturb = None
     if not (delay == 0 and k_end == 1.0):
@@ -113,17 +147,23 @@ def rollout(
 
     done_once = np.zeros(num_envs, dtype=bool)
     length = np.zeros(num_envs, dtype=np.int64)
+    # thrust the policy commands, kept per world over that world's FIRST episode only
+    thrust_trace = np.full((max_steps, num_envs), np.nan)
     out: list[dict[str, Any] | None] = [None] * num_envs
     try:
         obs, _ = env.reset(seed=seed)
-        for _ in range(max_steps):
+        for step in range(max_steps):
             with torch.no_grad():
                 action, _, _, _ = agent.get_action_and_value(
                     torch.as_tensor(np.asarray(obs), dtype=torch.float32), deterministic=True
                 )
-            obs, _, terminated, truncated, info = env.step(action.cpu().numpy())
+            raw = action.cpu().numpy()
+            obs, _, terminated, truncated, info = env.step(raw)
             active = ~np.asarray(info["dummy"], dtype=bool)
-            length += active & ~done_once
+            counting = active & ~done_once
+            thrust = map_action(raw, env.att_low, env.att_high)[:, THRUST_IDX]
+            thrust_trace[step, counting] = thrust[counting]
+            length += counting
             done = (np.asarray(terminated) | np.asarray(truncated)) & active & ~done_once
             for w in np.flatnonzero(done):
                 gates = int(np.asarray(info["n_gates_passed"])[w])
@@ -136,6 +176,9 @@ def rollout(
                     "success": success,
                     "timeout": bool(truncated[w] and not terminated[w]),
                     "cause": CAUSE_NAMES[int(np.asarray(info["cause"])[w])],
+                    **thrust_metrics(thrust_trace[: step + 1, w][
+                        ~np.isnan(thrust_trace[: step + 1, w])
+                    ]),
                 }
             done_once |= done
             if done_once.all():
@@ -179,6 +222,36 @@ def summarize(rows: list[dict[str, Any]], **meta: Any) -> dict[str, Any]:
         "lap_time_max_s": float(t.max()) if t.size else nan,
         "gates_mean": float(np.mean([r["n_gates"] for r in rows])) if n else nan,
         "causes": ";".join(f"{k}={v}" for k, v in sorted(causes.items())) or "-",
+        # how many of the n trials are distinct episodes: n_distinct = 1 means every trial came
+        # out the same, which is either a wiring bug (`rollout`'s check_distinct) or a scenario
+        # in which every trial really does fail the same way. The column makes it visible.
+        "n_distinct": len({(float(r["steps"]), float(r["n_gates"])) for r in rows}),
+        **thrust_summary(rows),
+    }
+
+
+def thrust_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Thrust demand over a scenario's episodes (NaN when the episodes carry no thrust columns).
+
+    `thrust_cmd_max` is the worst single step of any episode, `thrust_cmd_mean` and
+    `thrust_above_hi_pct` are weighted by the number of commanded steps, so a long episode counts
+    for more than a short one (the alternative - a mean of per-episode means - would let a
+    two-step crash weigh as much as a full lap).
+    """
+    nan = float("nan")
+    have = [r for r in rows if r.get("n_cmd_steps") not in (None, "")]
+    if not have:
+        return {"thrust_cmd_max": nan, "thrust_cmd_mean": nan, "thrust_above_hi_pct": nan,
+                "thrust_hi_N": THRUST_HI}
+    steps = np.array([float(r["n_cmd_steps"]) for r in have])
+    mean = np.array([float(r["thrust_cmd_mean"]) for r in have])
+    hi = np.array([float(r["thrust_above_hi_pct"]) for r in have])
+    total = float(steps.sum())
+    return {
+        "thrust_cmd_max": float(max(float(r["thrust_cmd_max"]) for r in have)),
+        "thrust_cmd_mean": float((mean * steps).sum() / total) if total else nan,
+        "thrust_above_hi_pct": float((hi * steps).sum() / total) if total else nan,
+        "thrust_hi_N": THRUST_HI,
     }
 
 
@@ -295,6 +368,7 @@ def resummarize(out_dir: str) -> Path:
             order.append(key)
         groups[key].append({
             **r,
+            **{c: float(r[c]) for c in EPISODE_THRUST_FIELDS if r.get(c) not in (None, "")},
             "success": str(r["success"]).strip().lower() in {"true", "1", "yes"},
             "time_s": float(r["time_s"]),
             "n_gates": float(r["n_gates"]),

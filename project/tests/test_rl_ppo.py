@@ -13,6 +13,7 @@ import torch
 from rl.env import ACT_DIM, OBS_DIM
 from rl.env import CAUSE_FLOOR, CAUSE_GATE, CAUSE_NONE, CAUSE_OBSTACLE, CAUSE_OOB
 from rl.ppo import (
+    DR_SEED_OFFSET,
     METRICS,
     Agent,
     Args,
@@ -20,7 +21,9 @@ from rl.ppo import (
     _episode_metrics,
     _save,
     load_agent,
+    load_into,
     machine_load,
+    perturb_of,
     train,
 )
 
@@ -273,3 +276,138 @@ def test_gates_gained_subtracts_the_spawn_offset():
     assert m["gates_mean_seg"] == pytest.approx(3.0)
     # a nominal start gains exactly what it passes
     assert m["gates_gained_mean_nom"] == pytest.approx(0.0)
+
+
+# region phase 2b: domain randomization and warm start
+
+
+def test_phase_2b_defaults_keep_the_phase_1_stack():
+    """`dr` is off by default, so `perturb_of` builds nothing and G1-G9 are unaffected."""
+    args = Args.create()
+    assert args.dr is False
+    assert perturb_of(args) is None
+    assert args.dr_k_end_range == (0.6, 1.0) and args.dr_delay_range == (0, 2)
+    assert args.dr_T_end_range == (4.0, 8.0) and args.dr_seed is None
+
+
+def test_perturb_of_passes_the_brief_ranges_and_its_own_seed_stream():
+    args = Args.create(dr=True, seed=7)
+    p = perturb_of(args)
+    assert p["k_end_range"] == (0.6, 1.0) and p["delay_range"] == (0, 2)
+    assert p["T_end_range"] == (4.0, 8.0) and p["freq"] == 50.0
+    assert p["seed"] == 7 + DR_SEED_OFFSET != 7, "the DR stream must not be the env/torch seed"
+    assert perturb_of(Args.create(dr=True, seed=7, dr_seed=1))["seed"] == 1
+    narrow = perturb_of(Args.create(dr=True, dr_k_end_range=(0.9, 0.9), dr_delay_range=(1, 1)))
+    assert narrow["k_end_range"] == (0.9, 0.9) and narrow["delay_range"] == (1, 1)
+
+
+def _perturb_wrapper(env: object) -> object | None:
+    """The `VecThrustDegradeDelay` in an env stack, or None."""
+    from rl.vec_perturb import VecThrustDegradeDelay
+
+    e = env
+    while e is not None:
+        if isinstance(e, VecThrustDegradeDelay):
+            return e
+        e = getattr(e, "env", None)
+    return None
+
+
+def test_the_dr_flag_is_what_puts_the_wrapper_in_the_training_stack():
+    """Without `dr` the command reaches the env untouched; with it, the brief's ranges are live."""
+    from rl.env import make_train_env
+
+    plain = make_train_env(2, perturb=perturb_of(Args.create()))
+    try:
+        assert _perturb_wrapper(plain) is None, "phase 1 must have no perturbation wrapper"
+    finally:
+        plain.close()
+    randomized = make_train_env(2, perturb=perturb_of(Args.create(dr=True, seed=0)))
+    try:
+        w = _perturb_wrapper(randomized)
+        assert w is not None and w.randomized
+        assert w.T_end_range == (4.0, 8.0) and w.k_end_range == (0.6, 1.0)
+        assert w.delay_range == (0, 2)
+        assert w.T_end.shape == (2,) and w.k_end.shape == (2,)
+    finally:
+        randomized.close()
+
+
+def test_a_run_without_dr_is_reproducible_step_for_step(tmp_path: Path):
+    """The phase-1 result must not move: same arguments, same `progress.csv`, same weights."""
+    kw = dict(
+        ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=32, num_minibatches=2,
+        update_epochs=1, seed=0, init_logstd=-1.0,
+    )
+    a = train(out_dir=str(tmp_path / "a"), **kw)
+    b = train(out_dir=str(tmp_path / "b"), **kw)
+    rows_a = list(csv.DictReader((a / "progress.csv").open()))
+    rows_b = list(csv.DictReader((b / "progress.csv").open()))
+    drop = {"wall_s", "sps_loop", "sps_env"}  # timings, not results
+    assert [{k: v for k, v in r.items() if k not in drop} for r in rows_a] == [
+        {k: v for k, v in r.items() if k not in drop} for r in rows_b
+    ]
+    for p_a, p_b in zip(load_agent(a / "ckpt_final.pt").parameters(),
+                        load_agent(b / "ckpt_final.pt").parameters()):
+        assert torch.equal(p_a, p_b)
+    assert json.loads((a / "meta.json").read_text())["perturb"] is None
+
+
+def test_dr_reaches_the_run_and_is_recorded(tmp_path: Path):
+    out = train(
+        out_dir=str(tmp_path / "run"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=16,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-1.0, dr=True,
+    )
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["args"]["dr"] is True
+    assert meta["perturb"]["k_end_range"] == [0.6, 1.0]
+    assert meta["perturb"]["delay_range"] == [0, 2]
+    assert meta["perturb"]["T_end_range"] == [4.0, 8.0]
+    assert meta["perturb"]["seed"] == DR_SEED_OFFSET
+    assert meta["init_from"] is None
+
+
+def test_warm_start_loads_the_actor_the_critic_and_the_log_std(tmp_path: Path):
+    """`load_into` must reproduce the checkpoint's parameters exactly, log_std included."""
+    source = train(
+        out_dir=str(tmp_path / "src"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=16,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-0.5,
+    )
+    trained = load_agent(source / "ckpt_final.pt")
+    fresh = Agent(OBS_DIM, ACT_DIM, init_logstd=-1.0)
+    assert not torch.allclose(fresh.actor_logstd, trained.actor_logstd)
+    info = load_into(fresh, source / "ckpt_final.pt")
+    assert info["loaded"] == ["actor_mean", "critic", "actor_logstd"]
+    assert info["optimizer_state_restored"] is False and info["global_step"] == 16
+    for key, value in trained.state_dict().items():
+        assert torch.equal(fresh.state_dict()[key], value), key
+    assert any("critic" in k for k in trained.state_dict())
+
+
+def test_warm_start_is_recorded_and_starts_from_the_loaded_weights(tmp_path: Path):
+    """A 0-update run started from a checkpoint must save exactly that checkpoint back."""
+    source = train(
+        out_dir=str(tmp_path / "src"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=16,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-0.5,
+    )
+    out = train(
+        out_dir=str(tmp_path / "warm"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=0,
+        num_minibatches=2, update_epochs=1, seed=1, init_logstd=-1.0,
+        init_from=str(source / "ckpt_final.pt"),
+    )
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["init_from"]["global_step"] == 16
+    assert meta["init_from"]["path"].endswith("ckpt_final.pt")
+    assert meta["global_step"] == 0, "no new experience was collected"
+    before, after = load_agent(source / "ckpt_final.pt"), load_agent(out / "ckpt_final.pt")
+    for key, value in before.state_dict().items():
+        assert torch.equal(after.state_dict()[key], value), key
+
+
+def test_warm_start_refuses_a_checkpoint_of_another_shape(tmp_path: Path):
+    source = train(
+        out_dir=str(tmp_path / "src"), ckpt_every=0, num_envs=4, num_steps=4, total_timesteps=16,
+        num_minibatches=2, update_epochs=1, seed=0, init_logstd=-0.5,
+    )
+    with pytest.raises(ValueError, match="checkpoint is"):
+        load_into(Agent(OBS_DIM, 4, init_logstd=-1.0), source / "ckpt_final.pt")

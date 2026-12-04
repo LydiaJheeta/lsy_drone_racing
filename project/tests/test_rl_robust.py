@@ -7,13 +7,16 @@ import math
 import pytest
 
 from rl.robust import (
+    FIELDS,
     MPC_DELAYS,
     MPC_K_ENDS,
     T_END_LAP,
     T_END_MPC,
     mpc_grid_scenarios,
     scenarios,
+    THRUST_HI,
     summarize,
+    thrust_metrics,
     wilson,
 )
 
@@ -106,3 +109,43 @@ def test_the_mpc_grid_covers_every_cell_of_expB():
 def test_the_mpc_grid_can_also_be_read_at_the_mpc_t_end():
     g = mpc_grid_scenarios("mpc")
     assert all(s["T_end"] == T_END_MPC for s in g)
+
+
+# region phase 2b: thrust demand
+
+
+def test_thrust_metrics_count_the_steps_above_the_threshold():
+    m = thrust_metrics([0.30, 0.65, 0.64, 0.80, 0.50])
+    assert m["n_cmd_steps"] == 5
+    assert m["thrust_cmd_max"] == pytest.approx(0.80)
+    assert m["thrust_cmd_mean"] == pytest.approx(0.578)
+    # strictly above 0.64: 0.65 and 0.80, not the 0.64 itself
+    assert m["thrust_above_hi_pct"] == pytest.approx(40.0)
+    assert THRUST_HI == 0.64
+
+
+def test_thrust_metrics_of_an_empty_episode_are_not_a_number():
+    m = thrust_metrics([])
+    assert m["n_cmd_steps"] == 0
+    assert math.isnan(m["thrust_cmd_max"]) and math.isnan(m["thrust_above_hi_pct"])
+
+
+def test_the_scenario_thrust_summary_is_weighted_by_commanded_steps():
+    """A 2-step crash must not weigh as much as a 300-step lap."""
+    rows = [
+        {**_ep(True, 6.0), **thrust_metrics([0.7] * 300)},
+        {**_ep(False, 0.04, 0, "gate"), **thrust_metrics([0.1, 0.1])},
+    ]
+    s = summarize(rows, scenario="x")
+    assert s["thrust_cmd_max"] == pytest.approx(0.7)
+    assert s["thrust_cmd_mean"] == pytest.approx((0.7 * 300 + 0.1 * 2) / 302)
+    assert s["thrust_above_hi_pct"] == pytest.approx(100.0 * 300 / 302)
+    assert s["thrust_hi_N"] == THRUST_HI
+
+
+def test_a_scenario_without_thrust_columns_still_summarizes():
+    """The phase-2a `episodes.csv` has no thrust columns; `resummarize` must not fail on it."""
+    s = summarize([_ep(True), _ep(False, 1.0, 2, "gate")], scenario="x", delay=0, k_end=1.0,
+                  T_end=5.3, t_end_mode="lap")
+    assert math.isnan(s["thrust_cmd_max"]) and math.isnan(s["thrust_cmd_mean"])
+    assert s["laps"] == 1 and set(FIELDS) <= set(s), "every CSV column must be produced"

@@ -14,6 +14,15 @@ Differences from `lsy_drone_racing/control/train_rl.py`, all deliberate:
 * the actor has 3 outputs ([roll, pitch, thrust]); yaw is always commanded 0, so
   `actor_logstd` starts at `[-1, -1, 1]` (`train_rl.py:532-534` minus the yaw entry).
 
+Phase 2b adds two flags, both off by default so that G1-G9 reproduce unchanged:
+
+* `dr=True` puts `rl.vec_perturb.VecThrustDegradeDelay` in the stack with the brief's ranges
+  (`d ~ U{0,1,2}`, `k_end ~ U(0.6,1.0)`, `T_end ~ U(4,8) s`, redrawn per episode and per world);
+  `perturb_of` turns the `dr_*` arguments into the wrapper's kwargs and returns None when `dr`
+  is off, in which case no wrapper is built at all;
+* `train(init_from=<ckpt>)` warm-starts the actor, the critic and `actor_logstd` from a finished
+  run (`load_into`). The optimizer state is not restored and `global_step` restarts at 0.
+
 The rollout treats the autoreset "dummy" transition (gymnasium `AutoresetMode.NEXT_STEP`) the way
 cleanrl does: `dones[t]` holds the done flag of the *previous* step, so GAE zeroes the bootstrap
 across an episode boundary. The reward of a dummy transition is 0 by construction (see
@@ -57,6 +66,7 @@ from rl.env import (
 )
 
 RESULTS_DIR = Path(__file__).resolve().parents[1] / "results"
+PERTURB_FREQ = 50.0  # env step frequency the perturbation clock runs on (att_level0.toml)
 
 # episode-level columns, NaN in an update where no episode finished
 EPISODE_METRICS = [
@@ -127,6 +137,13 @@ class Args:
     p_nominal: float = 1.0  # probability of the nominal start when init_mode="segments"
     crash_penalty: float = 10.0  # magnitude of the terminal penalty for a crash (10 = the paper)
     spawn_mode: str = "mid"  # base point of a segment spawn: "mid" or "uniform" (see rl.env)
+    # phase 2b flags (see HANDOFF.md, "PPO phase 2b"). `dr=False` keeps the phase-1 stack exactly:
+    # no perturbation wrapper at all, so G1-G9 reproduce bit for bit.
+    dr: bool = False  # domain randomization of the command perturbation (rl.vec_perturb.DR)
+    dr_k_end_range: tuple[float, float] = (0.6, 1.0)
+    dr_delay_range: tuple[int, int] = (0, 2)  # inclusive, i.e. d ~ U{0, 1, 2}
+    dr_T_end_range: tuple[float, float] = (4.0, 8.0)  # seconds
+    dr_seed: int | None = None  # None -> seed + DR_SEED_OFFSET (its own stream, see `perturb_of`)
     # filled at runtime
     batch_size: int = 0
     minibatch_size: int = 0
@@ -140,6 +157,26 @@ class Args:
         args.minibatch_size = int(args.batch_size // args.num_minibatches)
         args.num_iterations = args.total_timesteps // args.batch_size
         return args
+
+
+DR_SEED_OFFSET = 10_000  # `dr_seed` default: a stream of its own, not the env/torch seed
+
+
+def perturb_of(args: Args) -> dict[str, Any] | None:
+    """The `perturb` kwargs of `make_train_env` for these arguments (None when `dr` is off).
+
+    With `dr=False` this returns None, i.e. no wrapper is built at all and the command reaches
+    the env untouched - the phase-1 stack of G1-G9, unchanged.
+    """
+    if not args.dr:
+        return None
+    return {
+        "k_end_range": tuple(args.dr_k_end_range),
+        "delay_range": tuple(int(x) for x in args.dr_delay_range),
+        "T_end_range": tuple(float(x) for x in args.dr_T_end_range),
+        "freq": PERTURB_FREQ,
+        "seed": args.seed + DR_SEED_OFFSET if args.dr_seed is None else int(args.dr_seed),
+    }
 
 
 def set_seeds(seed: int) -> None:
@@ -324,9 +361,16 @@ def train(
     ckpt_every: int = 50,
     log_every: int = 1,
     device: str = "cpu",
+    init_from: str | None = None,
     **kwargs: Any,
 ) -> Path:
-    """Train PPO on the gate-progress env and write metrics/checkpoints into a results folder."""
+    """Train PPO on the gate-progress env and write metrics/checkpoints into a results folder.
+
+    `init_from` is a warm start: the checkpoint's actor, critic and `actor_logstd` are loaded into
+    the fresh agent before the first update. The AdamW state is NOT carried over (it is not in the
+    checkpoint) and `global_step` restarts at 0, so the LR annealing covers `total_timesteps` of
+    new experience. The checkpoint's architecture must match (`obs_dim`, `act_dim`).
+    """
     args = Args.create(**kwargs)
     dev = torch.device(device)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -334,13 +378,19 @@ def train(
     out.mkdir(parents=True, exist_ok=True)
     set_seeds(args.seed)
 
+    perturb = perturb_of(args)
     envs = make_train_env(
-        args.num_envs, config=args.config, seed=args.seed, device=device,
+        args.num_envs, config=args.config, seed=args.seed, device=device, perturb=perturb,
         gate_bonus=args.gate_bonus, init_mode=args.init_mode, p_nominal=args.p_nominal,
         crash_penalty=args.crash_penalty, spawn_mode=args.spawn_mode,
     )
     n_passes = int(envs.unwrapped.n_passes)
     agent = Agent(OBS_DIM, ACT_DIM, init_logstd=args.init_logstd).to(dev)
+    warm_start = None
+    if init_from is not None:
+        warm_start = load_into(agent, init_from, device=device)
+        print(f"[ppo] warm start from {warm_start['path']} "
+              f"({warm_start['global_step']} steps, std {warm_start['policy_std']})", flush=True)
     optimizer = optim.AdamW(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     meta = {
@@ -353,6 +403,8 @@ def train(
         "platform": platform.platform(),
         "torch": torch.__version__,
         "machine_load_at_start": machine_load(),
+        "perturb": perturb,
+        "init_from": warm_start,
     }
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     print(f"[ppo] {out} | {args.num_iterations} updates x {args.batch_size} steps "
@@ -547,6 +599,30 @@ def _save(agent: Agent, args: Args, path: Path, global_step: int) -> None:
         },
         path,
     )
+
+
+def load_into(agent: Agent, path: str | Path, device: str = "cpu") -> dict[str, Any]:
+    """Load a checkpoint's weights into an existing `agent` (warm start) and describe what came in.
+
+    Loads the whole `state_dict`: the actor MLP, the critic MLP and the `actor_logstd` parameter
+    (the policy's exploration scale), which is what the phase-2b brief asks to carry over. The
+    optimizer state is not in the checkpoint and is therefore not restored.
+    """
+    ckpt = torch.load(Path(path), map_location=device, weights_only=False)
+    if (int(ckpt["obs_dim"]), int(ckpt["act_dim"])) != (agent.obs_dim, agent.act_dim):
+        raise ValueError(
+            f"checkpoint is {ckpt['obs_dim']}x{ckpt['act_dim']}, "
+            f"agent is {agent.obs_dim}x{agent.act_dim}"
+        )
+    agent.load_state_dict(ckpt["state_dict"])  # strict: actor + critic + actor_logstd, nothing else
+    return {
+        "path": str(Path(path).resolve()),
+        "global_step": int(ckpt["global_step"]),
+        "policy_std": [round(x, 6) for x in
+                       torch.exp(agent.actor_logstd.detach()).cpu().numpy().ravel().tolist()],
+        "loaded": ["actor_mean", "critic", "actor_logstd"],
+        "optimizer_state_restored": False,
+    }
 
 
 def load_agent(path: str | Path, device: str = "cpu") -> Agent:

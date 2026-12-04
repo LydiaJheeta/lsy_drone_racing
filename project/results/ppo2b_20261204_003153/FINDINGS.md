@@ -104,4 +104,61 @@ Filled in from `stages.txt` when the run finishes.
 
 ## Results
 
-(empty until the run finishes)
+### Status 2026-12-04 10:00: the run has NOT been executed
+
+`rl/run_phase2b.sh` was never started. The evidence, so that this is not mistaken for a crash:
+
+* this folder holds only `FINDINGS.md` - no `run.log`, no `stages.txt`, no `G10/`, no `G11/`,
+  no grid folders and no `summary.csv`, and the launcher creates `run.log` as its first act;
+* no process of the pipeline exists or existed (`pgrep` for `phase2b`, `run_phase2b`, `rl.ppo`);
+* the machine booted at 2026-12-03 23:49 and this folder is stamped 00:32, i.e. the folder is the
+  one made by hand before the hand-off, not output;
+* **no errors in any log, because no stage ran.** There is nothing to diagnose and nothing to
+  re-run: stage a has simply never been attempted.
+
+Everything that depends on the run is therefore still open: the G10 and G11 columns of the R1
+table, the training curves, and the whole speed-robustness front, whose critical-k sweep needs
+G10 and G11 to exist. What *can* be said from data already on disk is below.
+
+### What the existing CSVs already give (no new simulation)
+
+The G9 column of the R1 table is complete and was measured in phase 2a: 50 trials in each of the
+12 cells, `T_end = 5.3 s` (its own lap), in
+`results/ppo2a_robust_20261203_185643/mpc_grid/scenarios.csv` - a folder named after the *grid*
+it uses, not after the controller; its `meta.json` says `ckpt = G9`, `trained_with_perturbation:
+false`.
+
+The MPC columns exist only at **20 seeds and at `T_end = 18.75 s`**, from
+`results/grid_20261113_021212/expB` (default) and `results/round4_20261113_152402/expF`
+(`rpy_weight_scale=30`, and only for `d` in {0, 1} at `k_end = 1`). Those rows are **not
+comparable with the G9 column**, for the reason section 3 gives: the MPC's ramp is spread over
+18.75 s and its lap ends at 17.12 s, so a cell labelled `k_end = 0.7` degrades the MPC only to
+`1 - 0.3 x 17.12/18.75 = 0.726` by the finish, while the same label takes G9 all the way to 0.70.
+This is exactly what stage d at 50 seeds, and the common-`T_end` reading, are for. Reading the
+two columns against each other before then would overstate the MPC's thrust robustness.
+
+Thrust demand at the nominal point, from the logs that exist:
+
+| controller | max thrust | share of steps > 0.64 N | margin 0.8 / max | source |
+|---|---|---|---|---|
+| G9 | 0.7938 N | 34.6% | x1.008 | phase 2a, n=50 |
+| MPC default | 0.800000 N | 0.82% | x1.0000 | smoke run, n=1 |
+| MPC `rpy=30` | 0.7999999 N | not measured at this threshold | x1.0000 | expF, n=20 |
+| G10, G11 | - | - | - | needs stages a-c |
+
+So **the margin does not separate the controllers**: both saturate the 0.8 N ceiling and both have
+a margin of 1.00. Only the *share* of steps near the ceiling does (34.6% against 0.8%). Any
+"margin = 0.8/max" column in the final report will read 1.00 for every controller and carry no
+information; the phase-2a figure of x1.79 was the reference trajectory's requirement, not a
+controller's command.
+
+One number for the delay-as-distance reading is available without any simulation: the gate's
+half inner opening is 0.225 m (`gate_size = (0.45, 0.45)` in `race_core.py`, and `gate_passed`
+tests the drone's centre against it) and the drone's active collision geometry is a sphere of
+radius 0.086 m (`col_sphere` in `crazyflow/drones/cf21B_500.xml`; the 0.07 m box has
+`contype=0`). The lateral tolerance is therefore **0.225 - 0.086 = 0.139 m**, which a delay of
+tau eats entirely at **v = 6.95 m/s for tau = 20 ms (d=1)** and **v = 3.48 m/s for tau = 40 ms
+(d=2)**. The per-controller speeds that this must be compared against are not in the logs (no
+velocity trace is recorded), so that comparison waits for a recording pass.
+
+Filled in from `stages.txt` when the run finishes.

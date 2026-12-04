@@ -870,3 +870,26 @@ A single stage can be re-run on its own, e.g.
 `summary`). `policy_grid` takes `--extra='G9=results/.../ckpt_final.pt'` to put an older policy on
 exactly the same grid. The acados solver prints `QP solver returned error status 3` on every
 infeasible step of stage d; that is the MPC failing under the perturbation, not the script failing.
+
+### Status 2026-12-04: phase 2b is set up and committed, the run has still not happened
+
+`rl/run_phase2b.sh` has never been started. `results/ppo2b_20261204_003153/` holds only
+`FINDINGS.md`: no `run.log`, no `stages.txt`, no `G10/` or `G11/`, no `summary.csv`, and no process
+of the pipeline exists. No stage failed, because no stage ran. The start command is the one above.
+
+Until it runs, the R1 comparison has only its G9 column, measured in phase 2a over the same 12
+cells at 50 trials (`results/ppo2a_robust_20261203_185643/mpc_grid/`, whose `meta.json` names the
+G9 checkpoint - the folder is named after the grid, not the controller). The MPC rows that exist
+(`expB`, `expF`) are 20 seeds at `T_end = 18.75 s` and are **not comparable with it**: at that
+`T_end` the MPC's lap ends at 91% of the ramp, so its `k_end = 0.7` cell is really k = 0.726 at the
+finish, while G9's is 0.70. Stage d is what makes the two columns comparable.
+
+Two things that need no simulation and are already settled:
+
+* **the margin `0.8 / max thrust` carries no information.** G9 commands 0.7938 N, the MPC 0.800000
+  N; both margins are 1.00. What separates them is the share of steps above 0.64 N: 34.6% against
+  0.8%. Phase 2a's x1.79 was the *reference trajectory's* demand, not a controller's command;
+* **the gate's lateral tolerance is 0.139 m** = half the inner opening (0.225 m, `gate_size =
+  (0.45, 0.45)`, and `gate_passed` tests the drone centre) minus the active collision sphere
+  (0.086 m, `col_sphere` in `crazyflow/drones/cf21B_500.xml`; the 0.07 m box is `contype=0`). A
+  delay of tau spends all of it at v = 6.95 m/s for tau = 20 ms and v = 3.48 m/s for tau = 40 ms.

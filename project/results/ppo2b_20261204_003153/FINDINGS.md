@@ -8,7 +8,7 @@ finished, from `stages.txt`, `summary.csv` and the five `grid_*/` folders, on 20
 Phase 2a (`results/ppo2a_robust_20261203_185643/FINDINGS.md`) measured G9, which was trained with
 `perturb=None`: nominally 50/50 laps, but 3/50 at d=1 and 0/50 at k_end=0.7 with the ramp fitted to
 its own 5.25 s lap. The hypothesis it left open was that training *with* the perturbation would
-recover those cells. This phase tested it, and the answer is yes: see R3.1.
+recover those cells. This phase tested it, and the answer is yes: see "Conclusions", point 1.
 
 ## 1. What domain randomization means here
 
@@ -189,6 +189,10 @@ The ceiling is 1.9x, not 7x, and that is the honest expectation for stage d.
 
 ## Results
 
+The subsections below are named after what they hold - the grid, thrust, the
+conclusions. They are NOT the paper's research questions R1-R3, which are referred to by
+those names elsewhere in this file ("the R1 table") and are a different numbering.
+
 ### Outcome 2026-12-10 13:37:56: all five stages OK in 1 h 59 min
 
 The run finished with no failed stage, 26 minutes inside the lower end of the estimate.
@@ -222,7 +226,7 @@ The `T_end` field of a `k_end = 1.0` row shows the fallback constant, not a valu
 cell has no ramp (`t_end_mode: n/a`). The two MPC variants landed 4 ms apart, so the stage-d
 cells are comparable to each other as well as to the policies.
 
-#### R1: successes out of 50 per cell, Wilson 95%
+#### The grid: successes out of 50 per cell, Wilson 95%
 
 **G9**
 
@@ -274,7 +278,7 @@ Cells held at a rate of 0.90 or better, and the nominal lap:
 | `mpc_default` | **3/12** | 17.12 s | everything from d=1 upwards |
 | `mpc_rpy30` | **7/12** | 17.12 s | the whole d=2 column, and `d1_k0.55` |
 
-#### R2: the thrust distribution, and what the dwell column buys
+#### Thrust: the distribution, and what the dwell column buys
 
 The nominal cell and two perturbed cells per controller, pooled over the 50 episodes of the cell:
 
@@ -320,7 +324,7 @@ The MPC's perturbed cells are the clearest case: a flat p90 = p99 = 0.800 N with
 thrust continuously, not of an aggressive trajectory. In those cells `mpc_default` fails mostly
 into the `floor` (38-43 of 50 at d=2), which is what full thrust with a lost attitude looks like.
 
-#### R3: what the numbers say
+#### Conclusions: what the numbers say
 
 1. **The hypothesis holds: domain randomization recovers the delay cells.** This phase existed to
    test whether training *with* the perturbation recovers what G9 lost. It does, completely. G9

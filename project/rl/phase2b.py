@@ -119,12 +119,18 @@ def g9_plus_dr() -> dict[str, Any]:
     return {**PHASE1C_GRID["G9"], "dr": True}
 
 
-def cells() -> list[dict[str, Any]]:
-    """The 12 cells of the grid, in reading order (d outer, k_end inner)."""
+def cells(delays: Sequence[int] | None = None,
+          k_ends: Sequence[float] | None = None) -> list[dict[str, Any]]:
+    """The cells of a grid, in reading order (d outer, k_end inner).
+
+    The defaults are this phase's 12 cells. Phase 2c passes its own axes (a wider `k_end` range,
+    or a `k_end` curve at one delay) so that there is one definition of a cell label and one
+    ordering, and so that `plan[0]` is the nominal cell whenever `k_end = 1.0` is in the list.
+    """
     return [
         {"cell": f"d{d}_k{k:g}", "delay": d, "k_end": k}
-        for d in GRID_DELAYS
-        for k in GRID_K_ENDS
+        for d in (GRID_DELAYS if delays is None else delays)
+        for k in (GRID_K_ENDS if k_ends is None else k_ends)
     ]
 
 
@@ -149,8 +155,13 @@ def ckpt_every_updates(cfg: dict[str, Any], steps: int = CKPT_STEPS) -> int:
 
 
 def write_rows(path: Path, rows: Sequence[dict[str, Any]], fields: Sequence[str] | None = None):
-    """Write dict rows to a CSV (header from `fields`, or from the first row)."""
-    if not rows:
+    """Write dict rows to a CSV (header from `fields`, or from the first row).
+
+    With no rows and no `fields` there is no header to write and nothing is created; with
+    explicit `fields` the header is written on its own, so "the stage ran and found nothing" is
+    a readable file rather than a missing one.
+    """
+    if not rows and fields is None:
         return
     cols = list(fields) if fields else list(rows[0])
     with Path(path).open("w", newline="") as f:
@@ -164,12 +175,17 @@ def write_rows(path: Path, rows: Sequence[dict[str, Any]], fields: Sequence[str]
 # ----------------------------------------------------------------------------------------------
 
 
-def train_run(name: str, out_dir: str, seed: int = 0, device: str = "cpu") -> Path:
-    """Train G10 or G11 into `<out_dir>/<name>/` with a checkpoint every ~2M steps."""
+def train_run(name: str, out_dir: str, seed: int = 0, device: str = "cpu",
+              cfg: dict[str, Any] | None = None) -> Path:
+    """Train G10 or G11 into `<out_dir>/<name>/` with a checkpoint every ~2M steps.
+
+    `cfg` overrides this phase's registry, so a later phase can train its own run through exactly
+    this path (checkpoint cadence, warm-start resolution, progress plot) instead of copying it.
+    """
     from rl.plot_progress import plot
     from rl.ppo import train
 
-    cfg = dict(runs()[name])
+    cfg = dict(runs()[name] if cfg is None else cfg)
     init_from = cfg.pop("init_from")
     if init_from is not None:
         init_from = str((RESULTS_DIR.parent / init_from).resolve())
@@ -298,9 +314,10 @@ def eval_progress(
     return run / "eval_progress.csv"
 
 
-def train_and_evaluate(name: str, out_dir: str, seed: int = 0, device: str = "cpu") -> Path:
+def train_and_evaluate(name: str, out_dir: str, seed: int = 0, device: str = "cpu",
+                       cfg: dict[str, Any] | None = None) -> Path:
     """Stage a (`name="G10"`) or stage b (`name="G11"`): train, then the periodic evaluations."""
-    run_dir = train_run(name, out_dir, seed=seed, device=device)
+    run_dir = train_run(name, out_dir, seed=seed, device=device, cfg=cfg)
     eval_progress(str(run_dir), device=device)
     return run_dir
 
@@ -318,19 +335,24 @@ def policy_grid(
     config: str = "att_level0.toml",
     seed: int = 0,
     device: str = "cpu",
+    delays: Sequence[int] | None = None,
+    k_ends: Sequence[float] | None = None,
 ) -> Path:
     """Run one policy over the whole grid and write `scenarios.csv` + `episodes.csv`.
 
     The nominal cell (d=0, k_end=1.0) runs first, because its mean lap time is the `T_end` of
-    every degraded cell (see the module docstring).
+    every degraded cell (see the module docstring). `delays` and `k_ends` override the axes of
+    the grid (phase 2c); `k_end = 1.0` must be among them, since the rule needs that cell.
     """
     from rl.robust import FIELDS, summarize
 
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     ckpt = str(Path(ckpt).resolve())
-    plan = cells()
-    nominal = next(c for c in plan if c["delay"] == 0 and c["k_end"] == 1.0)
+    plan = cells(delays, k_ends)
+    nominal = next((c for c in plan if c["delay"] == 0 and c["k_end"] == 1.0), None)
+    if nominal is None:
+        raise ValueError("the grid needs the (d=0, k_end=1.0) cell: it measures T_end")
     rest = [c for c in plan if c is not nominal]
 
     summaries: list[dict[str, Any]] = []
@@ -381,7 +403,9 @@ def policy_grid(
     np.savez_compressed(out / "thrust_traces.npz", **archive)
     (out / "meta.json").write_text(json.dumps({
         "label": label, "ckpt": ckpt, "config": config, "num_envs": num_envs, "seed": seed,
-        "grid_delays": list(GRID_DELAYS), "grid_k_ends": list(GRID_K_ENDS),
+        "grid_delays": [int(d) for d in (GRID_DELAYS if delays is None else delays)],
+        "grid_k_ends": [float(k) for k in (GRID_K_ENDS if k_ends is None else k_ends)],
+        "cells": [c["cell"] for c in plan],
         "T_end_nominal_lap_s": T_end, "t_end_mode": "lap",
         "T_end_rule": "the ramp reaches k_end at the end of this policy's own measured lap",
         "wall_s": round(time.perf_counter() - t0, 1),
@@ -555,6 +579,8 @@ def mpc_grid(
     t_end: str = "lap",
     workers: int = 1,
     only: str | Sequence[str] | None = None,
+    delays: Sequence[int] | None = None,
+    k_ends: Sequence[float] | None = None,
 ) -> Path:
     """Run the MPC over the grid and write `conditions.csv` + `episodes.csv`.
 
@@ -571,7 +597,9 @@ def mpc_grid(
 
     `workers > 1` runs the (cell, seed) episodes in that many processes; the rows are written in
     the serial order regardless, and `mpc_parity` checks that they are the serial rows.
-    `only` restricts the grid to the named cells (for that check).
+    `only` restricts the grid to the named cells (for that check, and for phase 2c's front, which
+    wants three delays at `k_end = 1` plus a `k_end` curve at d=0 rather than the full product).
+    `delays` and `k_ends` override the axes of the grid before `only` filters them.
     """
     from run_eval import FIELDS
 
@@ -586,7 +614,7 @@ def mpc_grid(
     fields = [*FIELDS, "delay", "k_end", "T_end", "rpy_weight_scale", "wall_s",
               *EPISODE_THRUST_FIELDS]
 
-    plan = cells()
+    plan = cells(delays, k_ends)
     if only is not None:
         wanted = [c.strip() for c in (only.split(",") if isinstance(only, str) else only)]
         plan = [c for c in plan if c["cell"] in wanted]
@@ -666,7 +694,8 @@ def mpc_grid(
         "T_end_fallback": T_fallback,
         "rpy_weight_scale": rpy_weight_scale, "workers": workers,
         "cells": [c["cell"] for c in plan],
-        "grid_delays": list(GRID_DELAYS), "grid_k_ends": list(GRID_K_ENDS),
+        "grid_delays": [int(d) for d in (GRID_DELAYS if delays is None else delays)],
+        "grid_k_ends": [float(k) for k in (GRID_K_ENDS if k_ends is None else k_ends)],
         "wall_s": round(time.perf_counter() - t0, 1),
         "wilson": "95% score interval, rl.robust.wilson",
     }, indent=2))
@@ -830,17 +859,24 @@ def summary(out_dir: str) -> Path:
 
 
 def markdown_table(rows: list[dict[str, Any]]) -> str:
-    """The grid rows as one markdown table per controller (success rate with its CI)."""
-    controllers = sorted({r["controller"] for r in rows if r["t_end_mode"] != "progress"})
-    ks = [f"{k:g}" for k in GRID_K_ENDS]
+    """The grid rows as one markdown table per controller (success rate with its CI).
+
+    The two axes come from the rows themselves - k_end descending, delay ascending - so that a
+    grid with other axes than this phase's 12 cells (phase 2c) prints its own columns.
+    """
+    grid = [r for r in rows if r["t_end_mode"] != "progress"]
+    controllers = sorted({r["controller"] for r in grid})
+    ks = [f"{k:g}" for k in sorted({float(r["k_end"]) for r in grid}, reverse=True)] or \
+         [f"{k:g}" for k in GRID_K_ENDS]
+    ds = sorted({int(float(r["delay"])) for r in grid}) or list(GRID_DELAYS)
     md: list[str] = []
     for c in controllers:
-        by = {(str(r["delay"]), f"{float(r['k_end']):g}"): r
+        by = {(str(int(float(r["delay"]))), f"{float(r['k_end']):g}"): r
               for r in rows if r["controller"] == c}
         md.append(f"\n### {c} (successes/n, Wilson 95%)\n")
         md.append("| d \\ k_end | " + " | ".join(ks) + " |")
         md.append("|---" * (len(ks) + 1) + "|")
-        for d in GRID_DELAYS:
+        for d in ds:
             line = [f"**{d}**"]
             for k in ks:
                 r = by.get((str(d), k))

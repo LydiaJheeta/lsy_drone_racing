@@ -189,7 +189,29 @@ The ceiling is 1.9x, not 7x, and that is the honest expectation for stage d.
 
 ## Results
 
-### Status 2026-12-04 10:00: the run has NOT been executed
+### Status 2026-12-10 11:38:56: the run HAS been started
+
+`setsid nohup bash rl/run_phase2b.sh results/ppo2b_20261204_003153` started at **11:38:56 on
+2026-12-10**, into this folder, with the four changes above in `bb9dc48`. Stage a (G10) was
+training at ~6 900 steps/s two minutes in, i.e. the rate the estimate assumed (7 757 steps/s for
+G9's 20M run). Expected per stage, from that rate:
+
+| stage | expected end |
+|---|---|
+| a (G10, 30M + 8 evaluation points) | 13:05-13:15 |
+| b (G11, 10M warm-started + 3 points) | 13:35-13:50 |
+| c (the 12-cell grid for G10, G11, G9) | 13:40-13:56 |
+| d (the MPC, both variants, 7 workers) | 14:25-14:50 |
+| e (`summary.csv`) | +seconds |
+
+Status: `python -m rl.phase2b status --out_dir=results/ppo2b_20261204_003153`; the live log is
+`results/ppo2b_20261204_003153/run.log` and the per-stage outcome lands in `stages.txt`. Nothing
+else ran on the machine while the training was running.
+
+The section below is the pre-run state, kept because it says what the old CSVs settle on their
+own, and because it is the record that nothing had been attempted before 2026-12-10.
+
+### Status 2026-12-04 10:00: the run had NOT been executed
 
 `rl/run_phase2b.sh` was never started. The evidence, so that this is not mistaken for a crash:
 

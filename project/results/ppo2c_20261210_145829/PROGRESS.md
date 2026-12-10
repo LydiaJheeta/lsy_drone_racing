@@ -1,5 +1,9 @@
 # Phase 2c: progress note, written mid-run at 2026-12-10 16:45
 
+> **Superseded by `FINDINGS.md` in this directory, written after the run finished at 18:04.**
+> This file is kept as it was, as the record of what was known at 16:45 with stage d half done.
+> Where the two disagree about what had been run, FINDINGS is the later and correct one.
+
 The run started at 14:58:54 (`setsid nohup bash rl/run_phase2c.sh results/ppo2c_20261210_145829`)
 and is **still going**. This file holds what is already measured, so the numbers survive
 independently of the session that launched the run. It is not the FINDINGS file: that gets written

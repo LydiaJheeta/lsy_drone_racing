@@ -1,0 +1,21 @@
+stage,T_traj,condition,seed,success,n_gates,n_gates_total,steps,time_s,cause,detail,last_pos,min_z,min_z_airborne,final_z,group
+ppo2b_G12_ckpt_final,0.0,nominal,0,False,3,5,236,4.72,gate,gate_id=2 dist_to_frame=0.077 (heuristic),-0.940 -0.275 0.853,-0.0010000000474974513,0.15355819463729858,0.8526914119720459,collision
+ppo2b_G12_ckpt_final,0.0,nominal,1,False,3,5,240,4.8,gate,gate_id=2 dist_to_frame=0.081 (heuristic),-0.936 -0.282 0.849,-0.0010000000474974513,0.16494637727737427,0.8494524955749512,collision
+ppo2b_G12_ckpt_final,0.0,nominal,2,False,3,5,236,4.72,gate,gate_id=2 dist_to_frame=0.083 (heuristic),-0.935 -0.287 0.848,-0.0010000000474974513,0.1549406498670578,0.8480462431907654,collision
+ppo2b_G12_ckpt_final,0.0,nominal,3,False,3,5,241,4.82,gate,gate_id=2 dist_to_frame=0.069 (heuristic),-0.950 -0.276 0.852,-0.0010000000474974513,0.1610357016324997,0.8519608974456787,collision
+ppo2b_G12_ckpt_final,0.0,nominal,4,False,3,5,240,4.8,gate,gate_id=2 dist_to_frame=0.068 (heuristic),-0.957 -0.277 0.847,-0.0010000000474974513,0.16372713446617126,0.8474335074424744,collision
+ppo2b_G12_ckpt_final,0.0,nominal,5,True,5,5,323,6.46,success,,1.035 0.670 1.305,-0.0010000000474974513,0.1503489464521408,1.2889169454574585,success
+ppo2b_G12_ckpt_final,0.0,nominal,6,True,5,5,315,6.3,success,,1.055 0.691 1.314,-0.0010000000474974513,0.16029660403728485,1.297423243522644,success
+ppo2b_G12_ckpt_final,0.0,nominal,7,False,3,5,245,4.9,gate,gate_id=2 dist_to_frame=0.079 (heuristic),-0.941 -0.291 0.847,-0.0010000000474974513,0.1600515991449356,0.8470099568367004,collision
+ppo2b_G12_ckpt_final,0.0,nominal,8,False,3,5,237,4.74,gate,gate_id=2 dist_to_frame=0.077 (heuristic),-0.944 -0.294 0.848,-0.0010000000474974513,0.16692979633808136,0.8479044437408447,collision
+ppo2b_G12_ckpt_final,0.0,nominal,9,True,5,5,318,6.36,success,,1.029 0.712 1.292,-0.0010000000474974513,0.1675691306591034,1.2755374908447266,success
+ppo2b_G12_ckpt_final,0.0,nominal,10,True,5,5,317,6.34,success,,1.038 0.728 1.296,-0.0010000000474974513,0.16124367713928223,1.2785166501998901,success
+ppo2b_G12_ckpt_final,0.0,nominal,11,True,5,5,316,6.32,success,,1.049 0.699 1.309,-0.0010000000474974513,0.15344777703285217,1.2923495769500732,success
+ppo2b_G12_ckpt_final,0.0,nominal,12,False,3,5,238,4.76,gate,gate_id=2 dist_to_frame=0.077 (heuristic),-0.942 -0.293 0.849,-0.0010000000474974513,0.1621556133031845,0.8494592905044556,collision
+ppo2b_G12_ckpt_final,0.0,nominal,13,True,5,5,312,6.24,success,,1.066 0.702 1.314,-0.0010000000474974513,0.16013753414154053,1.2979708909988403,success
+ppo2b_G12_ckpt_final,0.0,nominal,14,False,3,5,239,4.78,gate,gate_id=2 dist_to_frame=0.075 (heuristic),-0.946 -0.287 0.847,-0.0010000000474974513,0.16726551949977875,0.8472914695739746,collision
+ppo2b_G12_ckpt_final,0.0,nominal,15,False,3,5,242,4.84,gate,gate_id=2 dist_to_frame=0.083 (heuristic),-0.935 -0.286 0.849,-0.0010000000474974513,0.1642039269208908,0.8494002819061279,collision
+ppo2b_G12_ckpt_final,0.0,nominal,16,False,3,5,241,4.82,gate,gate_id=2 dist_to_frame=0.071 (heuristic),-0.952 -0.282 0.847,-0.0010000000474974513,0.16433259844779968,0.8474864959716797,collision
+ppo2b_G12_ckpt_final,0.0,nominal,17,False,3,5,240,4.8,gate,gate_id=2 dist_to_frame=0.076 (heuristic),-0.943 -0.282 0.850,-0.0010000000474974513,0.16005562245845795,0.8498449325561523,collision
+ppo2b_G12_ckpt_final,0.0,nominal,18,False,3,5,238,4.76,gate,gate_id=2 dist_to_frame=0.078 (heuristic),-0.940 -0.281 0.850,-0.0010000000474974513,0.15464766323566437,0.8495793342590332,collision
+ppo2b_G12_ckpt_final,0.0,nominal,19,False,3,5,238,4.76,gate,gate_id=2 dist_to_frame=0.080 (heuristic),-0.939 -0.289 0.848,-0.0010000000474974513,0.16083379089832306,0.848141610622406,collision

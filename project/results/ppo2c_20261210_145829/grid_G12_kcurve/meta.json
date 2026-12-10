@@ -1,0 +1,30 @@
+{
+  "label": "G12_kcurve",
+  "ckpt": "/home/lydiajheeta/repos/lsy_drone_racing/project/results/ppo2c_20261210_145829/G12/ckpt_final.pt",
+  "config": "att_level0.toml",
+  "num_envs": 50,
+  "seed": 0,
+  "grid_delays": [
+    0
+  ],
+  "grid_k_ends": [
+    1.0,
+    0.9,
+    0.8,
+    0.7,
+    0.6,
+    0.5
+  ],
+  "cells": [
+    "d0_k1",
+    "d0_k0.9",
+    "d0_k0.8",
+    "d0_k0.7",
+    "d0_k0.6",
+    "d0_k0.5"
+  ],
+  "T_end_nominal_lap_s": 6.364761904761906,
+  "t_end_mode": "lap",
+  "T_end_rule": "the ramp reaches k_end at the end of this policy's own measured lap",
+  "wall_s": 18.5
+}

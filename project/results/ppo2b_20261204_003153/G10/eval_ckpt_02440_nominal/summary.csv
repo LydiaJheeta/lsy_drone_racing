@@ -1,0 +1,2 @@
+T_traj,condition,n,n_success,success_rate,lap_time_mean_s,lap_time_std_s,gates_mean_all,gates_mean_failed,failure_causes
+0.0,nominal,20,11,0.55,8.267272727272728,0.06510005014533889,3.35,1.3333333333333333,collision:9

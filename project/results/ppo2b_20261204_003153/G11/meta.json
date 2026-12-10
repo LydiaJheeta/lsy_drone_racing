@@ -1,0 +1,108 @@
+{
+  "timestamp": "20261210_124329",
+  "args": {
+    "seed": 0,
+    "torch_deterministic": true,
+    "total_timesteps": 10000000,
+    "learning_rate": 0.0015,
+    "num_envs": 256,
+    "num_steps": 32,
+    "anneal_lr": true,
+    "gamma": 0.99,
+    "gae_lambda": 0.97,
+    "num_minibatches": 8,
+    "update_epochs": 10,
+    "norm_adv": true,
+    "clip_coef": 0.26,
+    "clip_vloss": true,
+    "ent_coef": 0.001,
+    "vf_coef": 0.7,
+    "max_grad_norm": 1.5,
+    "target_kl": null,
+    "config": "att_level0.toml",
+    "init_logstd": -1.0,
+    "gate_bonus": 0.0,
+    "init_mode": "segments",
+    "p_nominal": 0.25,
+    "crash_penalty": 1.0,
+    "spawn_mode": "uniform",
+    "dr": true,
+    "dr_k_end_range": [
+      0.6,
+      1.0
+    ],
+    "dr_delay_range": [
+      0,
+      2
+    ],
+    "dr_T_end_range": [
+      4.0,
+      8.0
+    ],
+    "dr_seed": null,
+    "batch_size": 8192,
+    "minibatch_size": 1024,
+    "num_iterations": 1220
+  },
+  "obs_dim": 41,
+  "act_dim": 3,
+  "n_passes": 5,
+  "device": "cpu",
+  "platform": "Linux-6.8.0-149-generic-x86_64-with-glibc2.35",
+  "torch": "2.8.0+cu128",
+  "machine_load_at_start": {
+    "loadavg": [
+      1.51,
+      2.8,
+      4.14
+    ],
+    "n_cpus": 8,
+    "torch_threads": 4,
+    "n_python_procs": 4,
+    "other_jobs": []
+  },
+  "perturb": {
+    "k_end_range": [
+      0.6,
+      1.0
+    ],
+    "delay_range": [
+      0,
+      2
+    ],
+    "T_end_range": [
+      4.0,
+      8.0
+    ],
+    "freq": 50.0,
+    "seed": 10000
+  },
+  "init_from": {
+    "path": "/home/lydiajheeta/repos/lsy_drone_racing/project/results/ppo1c20m_g9_20261203_173005/G9/ckpt_final.pt",
+    "global_step": 19996672,
+    "policy_std": [
+      0.086209,
+      0.054236,
+      0.146197
+    ],
+    "loaded": [
+      "actor_mean",
+      "critic",
+      "actor_logstd"
+    ],
+    "optimizer_state_restored": false
+  },
+  "machine_load_at_end": {
+    "loadavg": [
+      4.61,
+      5.11,
+      4.9
+    ],
+    "n_cpus": 8,
+    "torch_threads": 4,
+    "n_python_procs": 4,
+    "other_jobs": []
+  },
+  "wall_s": 1220.35,
+  "global_step": 9994240
+}

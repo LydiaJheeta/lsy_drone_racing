@@ -1,14 +1,14 @@
-# Phase 2b: PPO with domain randomization (set up 2026-12-04, not yet run)
+# Phase 2b: PPO with domain randomization (set up 2026-12-04, run 2026-12-10)
 
-This folder is the output directory of `rl/run_phase2b.sh`. At the time of writing it holds only
-this file: the implementation and the decisions are recorded here **before** the run, so that what
-was decided in advance is separable from what the numbers later say. Everything below the line
-"## Results" is empty until the stages finish.
+This folder is the output directory of `rl/run_phase2b.sh`. Sections 1-6 were written **before**
+the run, so that what was decided in advance stays separable from what the numbers then said;
+they have not been edited since. Everything under "## Results" was written after the run
+finished, from `stages.txt`, `summary.csv` and the five `grid_*/` folders, on 2026-12-10.
 
 Phase 2a (`results/ppo2a_robust_20261203_185643/FINDINGS.md`) measured G9, which was trained with
 `perturb=None`: nominally 50/50 laps, but 3/50 at d=1 and 0/50 at k_end=0.7 with the ramp fitted to
 its own 5.25 s lap. The hypothesis it left open was that training *with* the perturbation would
-recover those cells. This phase tests it.
+recover those cells. This phase tested it, and the answer is yes: see R3.1.
 
 ## 1. What domain randomization means here
 
@@ -189,7 +189,194 @@ The ceiling is 1.9x, not 7x, and that is the honest expectation for stage d.
 
 ## Results
 
-### Status 2026-12-10 11:38:56: the run HAS been started
+### Outcome 2026-12-10 13:37:56: all five stages OK in 1 h 59 min
+
+The run finished with no failed stage, 26 minutes inside the lower end of the estimate.
+`stages.txt`, against what was predicted above:
+
+| stage | measured | predicted | what it produced |
+|---|---|---|---|
+| a | 3 869 s (64.5 min) | 13:05-13:15 | G10, 30M steps with DR, 8 evaluation points |
+| b | 1 302 s (21.7 min) | 13:35-13:50 | G11, 10M warm-started, 3 points |
+| c | 107 s (1.8 min) | 13:40-13:56 | the 12-cell grid for G10, G11 and G9 |
+| d | **1 859 s (31.0 min)** | 14:25-14:50, i.e. 40-55 min | `mpc_default` 807 s + `mpc_rpy30` 1 050 s, 7 workers |
+| e | 3 s | +seconds | `summary.csv`, 93 rows |
+
+Stage d came in at 31 min against the 40-55 min predicted from the 1.9x measurement, so the
+parallel estimate was conservative, not optimistic. Nothing else ran on the machine throughout.
+
+#### The `T_end` rule, as measured
+
+Every grid measured its own nominal lap first and imposed it on its 11 ramp cells
+(`t_end_mode: lap` in all five `meta.json`):
+
+| controller | measured nominal lap = `T_end` | nominal lap, 50 trials |
+|---|---|---|
+| `G9` | 5.2712 s | 5.27 +- 0.20 s |
+| `G10` | 6.1756 s | 6.18 +- 0.03 s |
+| `G11` | 5.4924 s | 5.49 +- 0.04 s |
+| `mpc_default` | 17.125 s | 17.12 +- 0.03 s |
+| `mpc_rpy30` | 17.1212 s | 17.12 +- 0.02 s |
+
+The `T_end` field of a `k_end = 1.0` row shows the fallback constant, not a value in use: that
+cell has no ramp (`t_end_mode: n/a`). The two MPC variants landed 4 ms apart, so the stage-d
+cells are comparable to each other as well as to the policies.
+
+#### R1: successes out of 50 per cell, Wilson 95%
+
+**G9**
+
+| d \ k_end | 1 | 0.85 | 0.7 | 0.55 |
+|---|---|---|---|---|
+| **0** | 50/50 [0.93, 1.00] | 49/50 [0.90, 1.00] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] |
+| **1** | 3/50 [0.02, 0.16] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] |
+| **2** | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] |
+
+**G10**
+
+| d \ k_end | 1 | 0.85 | 0.7 | 0.55 |
+|---|---|---|---|---|
+| **0** | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 0/50 [0.00, 0.07] |
+| **1** | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 0/50 [0.00, 0.07] |
+| **2** | 48/50 [0.87, 0.99] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 0/50 [0.00, 0.07] |
+
+**G11**
+
+| d \ k_end | 1 | 0.85 | 0.7 | 0.55 |
+|---|---|---|---|---|
+| **0** | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 13/50 [0.16, 0.40] |
+| **1** | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 0/50 [0.00, 0.07] |
+| **2** | 48/50 [0.87, 0.99] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 0/50 [0.00, 0.07] |
+
+**mpc_default**
+
+| d \ k_end | 1 | 0.85 | 0.7 | 0.55 |
+|---|---|---|---|---|
+| **0** | 48/50 [0.87, 0.99] | 46/50 [0.81, 0.97] | 49/50 [0.90, 1.00] | 0/50 [0.00, 0.07] |
+| **1** | 0/50 [0.00, 0.07] | 1/50 [0.00, 0.10] | 1/50 [0.00, 0.10] | 0/50 [0.00, 0.07] |
+| **2** | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] |
+
+**mpc_rpy30**
+
+| d \ k_end | 1 | 0.85 | 0.7 | 0.55 |
+|---|---|---|---|---|
+| **0** | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] | 50/50 [0.93, 1.00] |
+| **1** | 46/50 [0.81, 0.97] | 46/50 [0.81, 0.97] | 46/50 [0.81, 0.97] | 0/50 [0.00, 0.07] |
+| **2** | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] | 0/50 [0.00, 0.07] |
+
+Cells held at a rate of 0.90 or better, and the nominal lap:
+
+| controller | cells >= 0.90 | nominal lap | where it breaks |
+|---|---|---|---|
+| `G9` | **2/12** | 5.27 s | any delay at all; `gate` misses |
+| `G10` | **9/12** | 6.18 s | only `k_end = 0.55`, and there on `obstacle` |
+| `G11` | **9/12** | 5.49 s | only `k_end = 0.55`, mostly on `gate` |
+| `mpc_default` | **3/12** | 17.12 s | everything from d=1 upwards |
+| `mpc_rpy30` | **7/12** | 17.12 s | the whole d=2 column, and `d1_k0.55` |
+
+#### R2: the thrust distribution, and what the dwell column buys
+
+The nominal cell and two perturbed cells per controller, pooled over the 50 episodes of the cell:
+
+| controller | cell | p50 | p90 | p99 | >0.64 N | >=0.79 N | longest run | rate |
+|---|---|---|---|---|---|---|---|---|
+| `G9` | `d0_k1` | 0.512 | 0.771 | 0.790 | 34.6% | 0.9% | **140 ms** | 50/50 |
+| `G9` | `d2_k0.7` | 0.641 | 0.770 | 0.785 | 50.1% | 0.4% | **20 ms** | 0/50 |
+| `G9` | `d2_k0.55` | 0.724 | 0.786 | 0.792 | 62.7% | 5.3% | **300 ms** | 0/50 |
+| `G10` | `d0_k1` | 0.465 | 0.785 | 0.799 | 23.9% | 8.7% | **320 ms** | 50/50 |
+| `G10` | `d2_k0.7` | 0.673 | 0.797 | 0.799 | 54.2% | 16.0% | **320 ms** | 50/50 |
+| `G10` | `d2_k0.55` | 0.743 | 0.800 | 0.800 | 65.8% | 32.1% | **960 ms** | 0/50 |
+| `G11` | `d0_k1` | 0.480 | 0.712 | 0.773 | 20.9% | 0.0% | **20 ms** | 50/50 |
+| `G11` | `d2_k0.7` | 0.624 | 0.776 | 0.789 | 47.1% | 0.5% | **200 ms** | 50/50 |
+| `G11` | `d2_k0.55` | 0.670 | 0.790 | 0.797 | 57.0% | 9.9% | **640 ms** | 0/50 |
+| `mpc_default` | `d0_k1` | 0.464 | 0.493 | 0.587 | 0.8% | 0.1% | **20 ms** | 48/50 |
+| `mpc_default` | `d2_k0.7` | 0.557 | 0.800 | 0.800 | 43.0% | 30.0% | **1620 ms** | 0/50 |
+| `mpc_default` | `d2_k0.55` | 0.524 | 0.800 | 0.800 | 39.6% | 26.1% | **800 ms** | 0/50 |
+| `mpc_rpy30` | `d0_k1` | 0.429 | 0.449 | 0.587 | 0.7% | 0.1% | **20 ms** | 50/50 |
+| `mpc_rpy30` | `d2_k0.7` | 0.506 | 0.800 | 0.800 | 34.7% | 21.7% | **1100 ms** | 0/50 |
+| `mpc_rpy30` | `d2_k0.55` | 0.507 | 0.800 | 0.800 | 33.9% | 22.0% | **680 ms** | 0/50 |
+
+Three readings the dropped max/margin columns could not have given:
+
+1. **Headroom predicts nothing.** The nominal MPC has by far the most of it - p90 = 0.493 N,
+   0.75% of steps above 0.64 N - and it is the controller that collapses first, at d=1. G10 lives
+   permanently against the ceiling (p90 = 0.785 N, 8.7% of steps saturated even in its nominal
+   cell) and holds 9 of 12 cells. For a trained policy the ceiling is a working point; for the
+   MPC, reaching it is a symptom.
+2. **A long dwell is sufficient for collapse, but it is not necessary.** All **19** cells whose
+   longest unbroken stretch at or above 0.79 N exceeds 600 ms have a success rate of 0.00 or 0.02,
+   with no exception; the best anywhere above that threshold is 1/50, in `mpc_default`'s `d1_k0.85`
+   and `d1_k0.7`. The best-performing cell that comes closest to the line from below,
+   `mpc_rpy30 d0_k0.55`, holds 50/50 at exactly 600 ms. But 11 cells fail with a *short* dwell,
+   ten of them G9's delay cells, so the converse does not hold and the dwell is a one-way test:
+   sustained saturation means the cell is lost, silence from the dwell column means nothing.
+3. **Saturation is not what kills G9.** At d=2, k=1 its longest saturated stretch is 20 ms and
+   0.5% of its steps are saturated, and it still loses 50 of 50 episodes - every one of them a
+   `gate` miss. That failure is tracking under delay, with nothing to do with the thrust limit,
+   which is exactly what a max column reading 1.00 for all five controllers hid for four rounds.
+
+The MPC's perturbed cells are the clearest case: a flat p90 = p99 = 0.800 N with runs of
+760-1960 ms is the fingerprint of a solver that has lost the attitude and is commanding full
+thrust continuously, not of an aggressive trajectory. In those cells `mpc_default` fails mostly
+into the `floor` (38-43 of 50 at d=2), which is what full thrust with a lost attitude looks like.
+
+#### R3: what the numbers say
+
+1. **The hypothesis holds: domain randomization recovers the delay cells.** This phase existed to
+   test whether training *with* the perturbation recovers what G9 lost. It does, completely. G9
+   goes from 50/50 nominal to **3/50 at d=1** and 0/50 at d=2; G10 and G11 hold **50/50 at d=1 at
+   every `k_end` down to 0.7**, and 48/50 at d=2, k=1. The confidence intervals do not touch, so
+   this is not sampling noise: [0.02, 0.16] against [0.93, 1.00].
+2. **Phase 2a's G9 reproduced exactly, all 12 cells.** The re-run at the re-measured
+   `T_end = 5.2712 s` returns cell for cell what phase 2a measured at the rounded 5.3 s: 50/50,
+   49/50, 0, 0 on the d=0 row, 3/50 then zeros at d=1, zeros at d=2. The seeds are deterministic
+   and the 0.6% change in `T_end` moved nothing, which is a cross-check on the whole new code
+   path, thrust traces included.
+3. **Phase 2a's conclusion 2 is now reversed.** It read: "on delay the retuned MPC beats the
+   policy outright, 18/20 = 90% at d=1 against 3/50 = 6%". With domain randomization the
+   comparison at d=1, k=1 is **G10 and G11 at 50/50 = 1.00 against `mpc_rpy30` at 46/50 = 0.92
+   and `mpc_default` at 0/50**. The retuned MPC was beating an *unrandomized* policy, not PPO.
+4. **G11 is the best controller the project has.** Same 9/12 cells as G10, but a 5.49 s lap
+   against 6.18 s, from 10M warm-started steps instead of 30M - a third of the compute. The warm
+   start bought back 0.69 s of the 0.90 s that the randomization cost (G9, unrandomized, laps in
+   5.27 s), and gave up nothing for it: G11 also holds 13/50 at `d0_k0.55`, where G10 is at 0/50.
+   `rl.ppo` with `init_from` G9's checkpoint and `dr=True` for 10M steps is the recipe to keep.
+5. **Against the MPC on the same 12 cells: 9/12 and 3x the speed, against 7/12 and 3/12.**
+   `mpc_rpy30` is clearly the better MPC (7/12 against 3/12) and is the only controller that holds
+   `d0_k0.55` at 50/50, so high attitude weights really do buy ramp tolerance - but both variants
+   lose the whole d=2 column, where both policies are at 48-50 of 50. The MPC's 17.12 s lap is the
+   duration of its reference spline, not a speed it chose, so the 3x is a property of the design,
+   not a tuning deficit.
+6. **The cliff at `k_end = 0.55` is the edge of the training support, exactly.** Training drew
+   `k_end` from `U(0.6, 1.0)` (section 1), so 0.7 is inside it and **0.55 is outside it** - and
+   that is precisely where both policies go from 1.00 to 0.00. Delay, drawn over the full
+   {0, 1, 2} in training, generalizes perfectly to d=2 in evaluation; the thrust scale does not
+   extrapolate 0.05 below its support. The two policies also fail there in different ways: G10 by
+   `obstacle`, 49-50 of 50, G11 by `gate`, 50 of 50 at d>=1 and 23 gate + 14 obstacle at d=0. For
+   G10 it is also where the dwell goes to 800-960 ms.
+7. **G10 needed nearly all of its 30M steps, and its curve is not monotone.** The 8 intermediate
+   evaluation points (`G10/eval_progress.csv`, 20 trials each) read 0/20 in all three scenarios at
+   4M, 8M, 12M and 16M; 11/20 nominal at 20M; 20/20 at 24M; then back to 12/20 at 28M; 20/20 at
+   30M. Had the budget been 28M the run would have looked like a failure. G11, warm-started, was
+   already at 20/20 in all three scenarios at its **first** checkpoint, 4M steps in, and never
+   dropped below 19/20 after it - which is the second argument for the warm start, beside the lap
+   time.
+
+#### Still open
+
+* **The critical `k_end` is bracketed but not located.** Both policies are at 1.00 for
+  `k_end = 0.7` and 0.00 for 0.55 at d>=1, so the collapse is somewhere in between and the grid
+  cannot say where. The obvious hypothesis is that it sits at the 0.6 edge of the training
+  support; a sweep of `k_end` in {0.65, 0.60, 0.575} at d in {0, 1} would test that directly and
+  costs about a minute per policy per cell in stage c. The matching question - whether widening
+  the training range to `U(0.5, 1.0)` just moves the cliff down - is one 10M warm-started run.
+* **The speed-robustness front** now has three usable points (G9 5.27 s / 2 cells, G11 5.49 s /
+  9 cells, G10 6.18 s / 9 cells) and two MPC points, which is enough to plot but not enough to
+  claim a frontier shape.
+* **Nothing has been run on hardware**, and the delay model is still a fixed integer step count
+  rather than a measured latency distribution.
+
+### Status 2026-12-10 11:38:56: the run was started
 
 `setsid nohup bash rl/run_phase2b.sh results/ppo2b_20261204_003153` started at **11:38:56 on
 2026-12-10**, into this folder, with the four changes above in `bb9dc48`. Stage a (G10) was

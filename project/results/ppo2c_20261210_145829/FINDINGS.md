@@ -1,4 +1,4 @@
-# Phase 2c: the cliff is the hover floor, and the MPC cannot be made fast
+# Phase 2c: the cliff is the hover floor, and this MPC's reference cannot be sped up
 
 Run on 2026-12-10, 14:58:54 to 18:04:04, three hours five minutes, all five stages OK.
 Driver `rl/phase2c.py`, runner `rl/run_phase2c.sh`, 24 tests in `tests/test_rl_phase2c.py`.
@@ -113,7 +113,8 @@ training, not per episode.
 Meanwhile `d=1, k=1` is 50/50 and `d=2, k=1` is 48/50. A one-step command delay repairs the cell
 that no perturbation at all breaks. What is measured about the 29 failures:
 
-* all 29 miss **gate 3 of 5** (`cause = gate`, `n_gates = 3`); none times out, none crashes early;
+* all 29 pass **three gates of five** and then strike a gate on the way to the fourth
+  (`cause = gate`, `n_gates = 3`, which counts gates *passed*); none times out;
 * their p99 commanded thrust is 0.789 N against 0.788 N for the 21 successes, both pinned at the
   0.8 N ceiling, so the failing runs are not short of thrust;
 * the count is 21/50 in `grid_G12` and 21/50 in `grid_G12_kcurve`, two separate evaluations of the
@@ -144,14 +145,31 @@ that everything else is compared against.
 | MPC T=12 default | 10.977 s | 0.60 | 0.42 | 0.68 | 0.50 | 0.48 | 0.00 | **none** | 0.00 | 0.00 |
 | MPC T=12 rpy30 | 10.976 s | 0.10 | 0.08 | 0.08 | 0.06 | 0.06 | 0.00 | **none** | 0.12 | 0.00 |
 
-Four things this settles.
+Four things this settles, and one boundary on the first of them.
 
-**The MPC's speed knob buys nothing.** Going from T=18.75 to T=12 takes the lap from 17.1 s to
+**This MPC's speed knob buys nothing.** Going from T=18.75 to T=12 takes the lap from 17.1 s to
 11.0 s, a 36% cut, and takes the *nominal* success rate from 0.96 to 0.60 with default weights and
 from 1.00 to 0.10 with rpy30. The fastest MPC point in the study is still **1.7x slower than the
 slowest policy** and fails two laps in five without any perturbation at all. There is no setting of
-`T_traj` at which the MPC reaches policy lap times, so the two families do not overlap on the speed
-axis and the "front" is really two clusters.
+`T_traj` at which this MPC reaches policy lap times, so the two families do not overlap on the
+speed axis and the "front" is really two clusters.
+
+**What that claim covers, and what it does not.** The statement is about **this** controller:
+`my_mpc.py` tracks a `CubicSpline` through hand-chosen waypoints, parameterised uniformly over
+`[0, T_traj]` (`my_mpc.py:263-289`), and `T_traj` is the only speed knob it has. Lowering it is a
+uniform time rescale of **one fixed geometric path**: the same curve, flown with velocities scaled
+by `18.75 / T` and accelerations by `(18.75 / T)^2` everywhere along it, including wherever that
+hand-drawn path is tighter than it needs to be. The collapse measured above is therefore the
+collapse of *time-rescaling a fixed reference*, and it says nothing about model predictive control
+in general.
+
+In particular it is **not** a measurement of the time-optimal formulation the paper uses, where the
+path itself is planned for the speed rather than replayed faster, and where the solver is free to
+cut a wider line through a corner it would otherwise have to decelerate for. A time-optimal MPC
+would have to be built and measured before anything here could be read as "MPC is slower than
+PPO". What is measured is narrower and still useful: **the reference this project's MPC tracks
+cannot be sped up by rescaling it, so the lap times in the comparison table are not a free
+parameter that could be tuned to close the gap.**
 
 **The retuned weights invert.** rpy30 is strictly better than default at T=18.75 (1.00 vs 0.96
 nominal, 0.92 vs 0.00 at d=1) and at T=16 (1.00 vs 0.88, 0.58 vs 0.00), and strictly worse at
@@ -224,10 +242,13 @@ G12's worst, which is its own open question and one phase 2b already flagged.
 
 * **Why G12 fails at k=1 is a hypothesis.** `k_end = 1.0` has probability zero under
   `U(0.45, 1.0)`, so the policy has never flown with undegraded thrust and plausibly pre-
-  compensates for a scale it no longer gets, overshooting gate 3. Everything measured is
-  consistent with that and none of it tests it. The cheap test is a G12 evaluation at k = 0.99 and
-  0.95: if the reading is right, the rate climbs steeply off 1.0. The clean test is a G13 trained
-  on `U(0.45, 1.0]` with an atom at exactly 1.0.
+  compensates for a scale it no longer gets, losing the segment after gate 3. Everything measured
+  here is consistent with that and none of it tests it. The cheap test is a G12 evaluation at
+  k = 0.99 and 0.95; the clean test is a G13 trained on `U(0.45, 1.0]` with an atom at exactly 1.0.
+  **The cheap one has since been run** - `results/ppo2d_20261210_182359/FINDINGS.md`: the rate goes
+  0.42, 0.56, 0.60, 0.82 at k = 1, 0.99, 0.97, 0.95 while G11 stays at 1.00 throughout, so the
+  failure is a property of the immediate neighbourhood of 1.0 and not of the nominal cell. G13 is
+  still not trained.
 * **The hover floor is inferred from arithmetic and a 0-of-1750 boundary, not from a trace.** No
   altitude or delivered-thrust trace below k=0.53 has been examined to confirm the drone is simply
   sinking. The traces are in each grid's `thrust_traces.npz`, which is gitignored but on disk.
@@ -239,5 +260,9 @@ G12's worst, which is its own open question and one phase 2b already flagged.
 * **The front has no policy points between 6.4 s and 11.0 s**, so the "two clusters" reading
   describes the measured points honestly but says nothing about the gap. A policy trained with a
   lap-time penalty, or an MPC at T=8, would fill it.
+* **No time-optimal MPC was built or measured.** Every MPC point here is the same hand-drawn
+  waypoint spline at a different duration, so "the MPC has no fast setting" is a statement about
+  that reference and not about the method. This is the single largest gap between what this phase
+  measured and what the paper compares against.
 * **Nothing has been run on hardware**, and the delay model is still a fixed integer step count
   rather than a measured latency distribution.

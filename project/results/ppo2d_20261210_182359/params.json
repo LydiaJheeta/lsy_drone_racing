@@ -1,0 +1,19 @@
+{
+  "stages": "abc",
+  "num_envs": 50,
+  "seed": 0,
+  "device": "cpu",
+  "k_near": [
+    1.0,
+    0.99,
+    0.97,
+    0.95
+  ],
+  "policies": {
+    "G11": "results/ppo2b_20261204_003153/G11/ckpt_final.pt",
+    "G12": "results/ppo2c_20261210_145829/G12/ckpt_final.pt"
+  },
+  "gate_slot": 3,
+  "phase2b_dir": "results/ppo2b_20261204_003153",
+  "phase2c_dir": "results/ppo2c_20261210_145829"
+}

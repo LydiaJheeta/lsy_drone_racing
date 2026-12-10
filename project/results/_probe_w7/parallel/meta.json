@@ -1,0 +1,31 @@
+{
+  "label": "mpc_parity",
+  "controller": "my_mpc.py",
+  "config": "att_level0.toml",
+  "seeds": 21,
+  "T_traj": 18.75,
+  "T_end": 17.11904761904762,
+  "t_end_mode": "lap",
+  "T_end_nominal_lap_s": 17.119,
+  "T_end_rule": "the ramp reaches k_end at the end of this controller's own measured lap",
+  "T_end_fallback": 17.12,
+  "rpy_weight_scale": 1.0,
+  "workers": 7,
+  "cells": [
+    "d0_k1",
+    "d1_k0.7"
+  ],
+  "grid_delays": [
+    0,
+    1,
+    2
+  ],
+  "grid_k_ends": [
+    1.0,
+    0.85,
+    0.7,
+    0.55
+  ],
+  "wall_s": 83.7,
+  "wilson": "95% score interval, rl.robust.wilson"
+}

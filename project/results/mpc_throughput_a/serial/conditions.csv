@@ -1,0 +1,2 @@
+scenario,delay,k_end,T_end,t_end_mode,n,laps,lap_rate,ci_low,ci_high,lap_time_mean_s,lap_time_std_s,lap_time_min_s,lap_time_max_s,gates_mean,causes,n_distinct,thrust_cmd_max,thrust_cmd_mean,thrust_p50,thrust_p90,thrust_p99,thrust_above_hi_pct,thrust_sat_pct,thrust_sat_run_max_ms,thrust_hi_N,thrust_sat_N
+d1_k0.7,1,0.7,17.12,lap,21,0,0.0,0.0,0.154639018924847,nan,nan,nan,nan,0.5238095238095238,floor=5;gate=15;obstacle=1,19,0.8,0.5274598883498852,0.5385716000352064,0.799999999910765,0.7999999999999958,34.56536618754278,19.552817704768422,1220.0,0.64,0.79

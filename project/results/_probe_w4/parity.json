@@ -1,0 +1,9 @@
+{
+  "workers": 4,
+  "seeds": 21,
+  "cells": "d0_k1,d1_k0.7",
+  "parallel_wall_s": 84.9,
+  "parallel_episode_wall_s": 288.1,
+  "identical": null,
+  "diffs": []
+}

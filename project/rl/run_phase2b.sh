@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Phase 2b, end to end, SEQUENTIALLY. One stage at a time, one process at a time, nothing in
-# parallel. Every stage is its own python process, so a stage that dies cannot take the others
-# with it, and a stage can be re-run on its own afterwards.
+# Phase 2b, end to end, SEQUENTIALLY: one stage at a time, and NOTHING runs beside the training.
+# Every stage is its own python process, so a stage that dies cannot take the others with it, and
+# a stage can be re-run on its own afterwards. Stage d, which runs only after both trainings are
+# finished, is parallel over its seeds inside that one process (see below).
 #
 #   a   train G10: the G9 configuration + domain randomization, from scratch, 30M steps,
 #       a checkpoint every ~2M, then the periodic evaluations (nominal / d=1 / k_end=0.7)
 #   b   train G11: the same configuration warm-started from the G9 20M checkpoint, 10M steps,
 #       then the same periodic evaluations
-#   c   the final 12-cell grid (delay x k_end, d=2 included) for G10 and G11, 50 worlds a cell
-#   d   the MPC on the same grid, default weights and rpy_weight_scale=30, 50 seeds a cell
+#   c   the final 12-cell grid (delay x k_end, d=2 included) for G10, G11 AND G9, 50 worlds a cell
+#       (G9 comes in through `--extra`, which defaults to rl.phase2b.EXTRA_DEFAULT, so all three
+#       policies and both MPC variants are the same 12 cells, measured the same way, in one folder)
+#   d   the MPC on the same grid, default weights and rpy_weight_scale=30, 50 seeds a cell,
+#       parallel over the seeds (WORKERS processes) and with --t_end=lap: the ramp reaches k_end at
+#       the end of the MPC's own measured nominal lap, which is the rule every controller uses here
 #   e   summary.csv over everything above
 #
 # START (detached, survives the terminal closing; writes into results/ppo2b_<ts>/ unless a folder
@@ -34,6 +39,9 @@ cd "$PROJECT" || exit 1
 
 OUT="${1:-results/ppo2b_$(date +%Y%m%d_%H%M%S)}"
 STAGES="${2:-abcde}"
+# Stage d is the only parallel stage, and it runs strictly after the training: one core is left
+# for everything else. Stages a-c stay single-process.
+WORKERS="${WORKERS:-$(( $(nproc) - 1 ))}"
 mkdir -p "$OUT"
 LOG="$OUT/run.log"
 STATUS="$OUT/stages.txt"
@@ -42,7 +50,7 @@ PY=(env -u PYTHONPATH pixi run -e tests --frozen python -m rl.phase2b)
 
 {
   echo "================================================================================"
-  echo "phase 2b | out_dir=$OUT | stages=$STAGES | pid=$$"
+  echo "phase 2b | out_dir=$OUT | stages=$STAGES | workers(stage d)=$WORKERS | pid=$$"
   echo "started  $(date '+%Y-%m-%d %H:%M:%S') | host=$(uname -n) | load=$(cat /proc/loadavg)"
   echo "================================================================================"
 
@@ -53,7 +61,7 @@ PY=(env -u PYTHONPATH pixi run -e tests --frozen python -m rl.phase2b)
       a) args=(train_and_evaluate --name=G10 --out_dir="$OUT") ;;
       b) args=(train_and_evaluate --name=G11 --out_dir="$OUT") ;;
       c) args=(final_policies --out_dir="$OUT") ;;
-      d) args=(final_mpc --out_dir="$OUT") ;;
+      d) args=(final_mpc --out_dir="$OUT" --t_end=lap --workers="$WORKERS") ;;
       e) args=(summary --out_dir="$OUT") ;;
     esac
     if [ ${#args[@]} -eq 0 ]; then

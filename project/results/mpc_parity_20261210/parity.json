@@ -1,0 +1,13 @@
+{
+  "workers": 7,
+  "seeds": 4,
+  "cells": "d0_k1,d1_k0.7",
+  "serial_wall_s": 32.5,
+  "serial_episode_wall_s": 29.3,
+  "parallel_wall_s": 50.2,
+  "parallel_episode_wall_s": 103.3,
+  "identical": true,
+  "diffs": [],
+  "n_diffs": 0,
+  "speedup": 0.65
+}

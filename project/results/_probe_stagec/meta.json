@@ -1,0 +1,22 @@
+{
+  "label": "G9smoke",
+  "ckpt": "/home/lydiajheeta/repos/lsy_drone_racing/project/results/ppo1c20m_g9_20261203_173005/G9/ckpt_final.pt",
+  "config": "att_level0.toml",
+  "num_envs": 4,
+  "seed": 0,
+  "grid_delays": [
+    0,
+    1,
+    2
+  ],
+  "grid_k_ends": [
+    1.0,
+    0.85,
+    0.7,
+    0.55
+  ],
+  "T_end_nominal_lap_s": 5.225,
+  "t_end_mode": "lap",
+  "T_end_rule": "the ramp reaches k_end at the end of this policy's own measured lap",
+  "wall_s": 21.2
+}

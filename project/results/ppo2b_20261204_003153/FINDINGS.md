@@ -65,26 +65,65 @@ The grid is the 12 cells of phase 2a's `mpc_grid`, which are the MPC's own `expB
 policy rows and the MPC rows line up: `d` in {0, 1, 2} x `k_end` in {1.0, 0.85, 0.7, 0.55}, 50
 trials per cell. d=2 is in it for every `k_end` (the phase-2a *sweep* only had d=2 at `k_end=1`).
 
-* a **policy** cell uses `T_end` = that policy's own measured mean nominal lap time, re-measured
-  per policy and per intermediate checkpoint instead of hard-coding G9's 5.3 s. This is phase 2a's
-  `lap` reading, which that phase argued is the comparable stress;
-* an **MPC** cell uses `T_end = T_traj = 18.75 s`, as every MPC round did and as `wrapper.py`
-  requires. The MPC's measured lap time is 17.12 s, so it finishes at ~91% of the ramp - close
-  enough to the whole drop to be comparable, unlike the policy at 28%;
+**One rule for every controller (changed 2026-12-10, before the run): the ramp reaches `k_end` at
+the end of that controller's OWN measured nominal lap.** Concretely:
+
+* the nominal cell (d=0, k_end=1.0) of each grid runs FIRST, and its mean lap time becomes the
+  `T_end` of every ramp cell of that grid. It is re-measured per policy, per intermediate
+  checkpoint and per MPC variant; nothing is hard-coded. G9's 5.3 s and the MPC's 17.12 s remain
+  in the code only as the fallback for a grid whose nominal cell completes no lap at all;
+* **for the record: every MPC evaluation of rounds 3 and 4 ran at `T_end = T_traj = 18.75 s`**,
+  which is `wrapper.py`'s documented requirement (the ramp must be the reference duration of the
+  experiment) and what `expB` and `expF` therefore contain. Because the MPC's lap ends at 17.12 s
+  = 91.3% of that ramp, a cell labelled `k_end = 0.7` had only degraded it to
+  `1 - 0.3 x 0.913 = 0.726` by the finish. Stage d now runs the MPC at `--t_end=lap`, i.e.
+  `T_end = 17.12 s`, so that its `k_end = 0.7` really is 0.70 at the finish, as it is for a
+  policy on its own lap. The old reading is still reachable with `--t_end=traj`, and the two must
+  not be mixed in one table: the rounds 3-4 numbers are the `traj` reading, the stage-d numbers
+  the `lap` one;
 * a cell with `k_end = 1.0` has no ramp at all, so its `t_end_mode` is `n/a`.
 
-## 4. Thrust demand
+**G9 is on this grid too** (changed 2026-12-10): stage c evaluates G10, G11 **and** G9, the last
+through `final_policies(extra=...)`, which defaults to G9's checkpoint. Phase 2a had already
+measured G9 on these 12 cells at the same n=50, but in a different folder and before the thrust
+distribution columns existed, and its `T_end` was the rounded 5.3 s rather than its re-measured
+lap. Re-running it costs ~1 minute and makes G9, G10, G11, `mpc_default` and `mpc_rpy30` five
+columns of 12 identical cells, measured by the same code in one folder.
 
-Every episode records the thrust the controller **asks for** (the mapped command at index 3, before
-`k(t)` and before the clip): `thrust_cmd_max`, `thrust_cmd_mean`, and the share of steps above
-`THRUST_HI = 0.64 N` = 80% of the 0.8 N ceiling. `rl.robust.thrust_metrics` is the single
-definition, used for both controllers.
+## 4. Thrust demand: the distribution and the dwell, not the max
 
-A smoke run of the MPC path already shows that **the max will not discriminate**: the MPC commands
-0.79999960 N, i.e. it also saturates the ceiling (consistent with the recorded fact that the
-nominal MPC runs bang-bang). The phase-2a figure of 0.446 N is the thrust the *reference
-trajectory* requires (diagnosis G), not what the solver commands. The share of steps above 0.64 N
-is the metric that separates them: 0.8% for the MPC at d=0, k=1 against 34.5% for G9.
+Every episode records the thrust the controller **asks for** (the command at index 3, before
+`k(t)` and before the clip). `rl.robust.thrust_metrics` is the single definition, used for both
+controllers.
+
+**The max and the margin `0.8 / max` were dropped as the headline (changed 2026-12-10): they do
+not discriminate.** The MPC commands 0.79999960 N and G9 commands 0.7938 N, so both saturate the
+ceiling and both margins read 1.00. (The phase-2a figure of 0.446 N, margin x1.79, is the thrust
+the *reference trajectory* requires - diagnosis G - not what the solver commands. Any
+"margin = 0.8/max" column in the final report would read 1.00 for every controller.) The two
+columns are kept in the CSVs for continuity with the earlier rounds, and the reported metrics are
+now, per controller and per cell:
+
+| column | definition |
+|---|---|
+| `thrust_p50`, `thrust_p90`, `thrust_p99` | percentiles of the commanded thrust, over the POOLED steps of all 50 episodes of the cell |
+| `thrust_above_hi_pct` | % of steps strictly above `THRUST_HI = 0.64 N` (80% of the ceiling) |
+| `thrust_sat_pct` | % of steps at or above `THRUST_SAT = 0.79 N`, i.e. effectively saturated |
+| `thrust_sat_run_max_ms` | the longest UNINTERRUPTED stretch at or above 0.79 N, in ms, over the episodes of the cell |
+
+The last one is the one the share cannot replace: 2% of steps at the ceiling spread over a lap
+leaves instantaneous reserve, 2% in one block does not. The percentiles are pooled over the raw
+steps and never averaged from per-episode percentiles (an average of percentiles is not a
+percentile); the raw traces are kept per grid in `thrust_traces.npz`, so the cell statistics can
+be recomputed without re-flying anything. The aggregation is weighted by commanded steps for the
+means and the two shares, and is the worst episode for the max and the longest run.
+
+A 4-world smoke run of G9 over the whole grid (`results/_probe_stagec`, 2026-12-10) shows the new
+columns separate what the max could not: at d=0, k=1 G9 sits at p50 0.507 / p90 0.771 / p99 0.788
+with 34.4% of steps above 0.64 N but only 0.6% at the ceiling and a longest saturated stretch of
+60 ms, while at d=0, k_end=0.7 the same policy runs at p50 0.609, 47.0% above 0.64 N, 7.3% at the
+ceiling and **320 ms** of unbroken saturation - it is pinned against the limit for a sixth of its
+lap. The MPC's figure to compare against (0.8% of steps above 0.64 N at n=1) comes with stage d.
 
 ## 5. Stages, and the cost of each
 
@@ -92,15 +131,61 @@ is the metric that separates them: 0.8% for the MPC at d=0, k=1 against 34.5% fo
 |---|---|---|---|
 | a | G10: G9 + DR from scratch, 30M steps, checkpoint every ~2M, then 8 evaluation points | 75-90 min | G9's 20M run did 19 996 672 steps in 2578.6 s = 7757 steps/s; a 6-update run at full scale measured 8000-10 000 steps/s with and without DR, i.e. the wrapper's cost is inside the noise |
 | b | G11: G9 + DR warm-started from G9-20M (actor, critic, `actor_logstd`), 10M steps, 3 evaluation points | 25-35 min | the same rate |
-| c | the 12-cell grid for G10 and G11, 50 worlds a cell | 2-4 min | 12 cells at 8 worlds took 24.5 s including ~8 s of start-up; phase 2a's 17 scenarios at 50 worlds took ~55 s |
-| d | the MPC on the same grid, default and `rpy_weight_scale=30`, 50 seeds a cell | 60-120 min | 8.4 ms of wall time per MPC step (12 episodes, 4521 steps, 37.8 s), and expB's per-cell step counts scaled to 50 seeds give ~231k steps for the default (~32 min); the retune survives more cells, so it costs more (~400-500k steps) and its d=2 column has never been measured, which is where the uncertainty is |
+| c | the 12-cell grid for G10, G11 and G9, 50 worlds a cell | 4-6 min | 12 cells at 8 worlds took 24.5 s including ~8 s of start-up; a 4-world pass over all 12 cells took 21 s; phase 2a's 17 scenarios at 50 worlds took ~55 s. Three policies now, not two |
+| d | the MPC on the same grid, default and `rpy_weight_scale=30`, 50 seeds a cell, **7 processes** | 40-55 min | measured 2026-12-10: 42 episodes / 21 920 steps in 83.7 s with 7 workers = **3.82 ms per step**, against 7.25 ms per step serial (speedup **1.9x**). expB's per-cell step counts scaled to 50 seeds give ~231k steps for the default and ~400-500k for the retune, i.e. ~630-730k steps -> 40-46 min, plus the per-worker warm-up and the uncertainty in the retune's never-measured d=2 column |
 | e | `summary.csv` | seconds | |
-| | **total** | **~3-4.5 h** | |
+| | **total** | **~2.5-3.2 h** (was 3-4.5 h) | |
 
 One evaluation point is a 20-seed nominal evaluation (23.5 s for G9, up to ~80 s for a policy
 whose episodes time out) plus two 20-world rollouts.
 
 Filled in from `stages.txt` when the run finishes.
+
+## 6. Stage d is parallel over the seeds, and it returns the serial rows exactly
+
+Stage d is the only expensive stage that is not training, and it runs strictly after both
+trainings, so it may use the machine: `workers = cores - 1 = 7` processes, one (cell, seed)
+episode each. **Nothing runs beside the training** - stages stay sequential and a-c stay
+single-process.
+
+What makes this safe, and what had to be arranged for it:
+
+* `my_mpc.create_ocp_solver` generates and builds `c_generated_code/` **relative to the working
+  directory**, on every controller construction. Two processes sharing a directory would overwrite
+  each other's build halfway through, so every worker gets its own directory
+  (`<grid>/_workers/SpawnPoolWorker-N/`, named after the pool slot so a re-run reuses the build);
+* spawn, not fork, because the parent has jax, torch and acados loaded;
+* `imap` keeps the results in task order, so `episodes.csv` is written in the serial order
+  whatever the worker count, and the nominal cell still runs first and alone - its lap time is
+  what the other 11 cells need for `T_end`.
+
+**The check (`rl.phase2b mpc_parity`, 2026-12-10, in `mpc_parity/`): 4 seeds x 2 cells
+(`d0_k1`, the cell that sets `T_end`, and the ramp cell `d1_k0.7`), run serially and with 7
+workers. Every value of `episodes.csv` and of `conditions.csv` is identical - 0 differing values
+out of 8 rows x ~30 columns - except `wall_s`, the measured wall time of the episode, which is the
+one column that may differ (`PARITY_IGNORED`).** 212 unit tests pass (was 194); the new ones cover
+the metric definitions, the measured-lap rule, the cell order and the restriction to named cells.
+
+### What the measurement says about the worker count
+
+| workers | 42 episodes, 21 920 steps | per step |
+|---|---|---|
+| 1 (serial) | ~158 s (from the per-cell serial means) | 7.25 ms |
+| 4 | 84.9 s | 3.87 ms |
+| 7 | 83.7 s | 3.82 ms |
+
+Two things it is NOT: the acados build (a controller construction costs 1.15 s whether
+`c_generated_code/` is already there or the directory is empty - `results/_probe_acados`), and the
+one-thread-per-worker environment the pool sets (`OMP/MKL/OPENBLAS_NUM_THREADS=1` plus a
+single-threaded `XLA_FLAGS`): a serial run under exactly that environment is as fast as one
+without it, 3.4/1.5/2.8 s against 3.4/1.6/2.9 s per episode (`results/_probe_1thread`).
+
+**4 and 7 workers are the same speed**, because this machine has 4 physical cores and 8 threads
+(i5-1135G7), and the per-episode wall time grows from 2.6 s to 8.5 s under 7-way load - the
+throughput saturates at the physical cores. 7 workers hold ~7.3 GB (1.04 GB each, measured), 4
+hold ~4.2 GB; both fit in the 11 GB free. The default is left at `cores - 1 = 7` as asked, since
+it is not slower; `WORKERS=4 bash rl/run_phase2b.sh ...` gets the same wall time for 3 GB less.
+The ceiling is 1.9x, not 7x, and that is the honest expectation for stage d.
 
 ## Results
 

@@ -29,11 +29,29 @@ Both are reported. Neither alone is "the" answer, and the gap between them is th
 ### Thrust demand
 
 Every episode also records the thrust the controller ASKS for - the mapped policy action at index
-3, before `k(t)` and before the clip - as `thrust_cmd_max`, `thrust_cmd_mean` and the share of
-steps above `THRUST_HI = 0.64 N` (80% of the 0.8 N ceiling). `thrust_metrics` is the single
-definition, used here and for the MPC in `rl.phase2b`, so the two controllers' columns compare.
-Per scenario the mean and the share are weighted by the number of commanded steps, and the max is
-over all steps of all episodes.
+3, before `k(t)` and before the clip. `thrust_metrics` is the single definition, used here and for
+the MPC in `rl.phase2b`, so the two controllers' columns compare.
+
+The max and the margin `0.8 / max` do NOT separate the two controllers: both saturate the 0.8 N
+ceiling (G9 commands 0.7938 N, the MPC 0.7999996 N), so both margins read 1.00. The columns that
+do separate them describe the *distribution* of the demand and how long it stays at the ceiling:
+
+* `thrust_p50`, `thrust_p90`, `thrust_p99` - percentiles of the commanded thrust (linear
+  interpolation, numpy's default);
+* `thrust_above_hi_pct` - share of steps strictly above `THRUST_HI = 0.64 N` (80% of the ceiling);
+* `thrust_sat_pct` - share of steps at or above `THRUST_SAT = 0.79 N`, i.e. effectively saturated;
+* `thrust_sat_run_max_ms` - the longest *uninterrupted* stretch at or above `THRUST_SAT`, in ms
+  (steps / freq). A controller that touches the ceiling for one step has margin left; one that
+  holds it for 400 ms has none, and the share alone cannot tell those apart.
+
+`thrust_cmd_max` and `thrust_cmd_mean` are kept because they are in every earlier CSV, not because
+they inform.
+
+Per scenario the mean and the two shares are weighted by the number of commanded steps, the max
+and the longest saturated run are the worst over the episodes, and the three percentiles are
+computed over the POOLED steps of all episodes of the cell (an average of per-episode percentiles
+is not a percentile). Pooling needs the raw traces, which `rollout` returns through its `traces`
+out-parameter; without them the percentile columns are NaN.
 
 ### Trials
 
@@ -63,35 +81,55 @@ T_END_MPC = 18.75  # T_traj of every MPC round
 T_END_LAP = 5.3  # measured G9 lap time, 5.26 s rounded to the wrapper's resolution
 MAX_STEPS = 1600  # truncation is 1500 steps, so every episode ends inside this
 THRUST_HI = 0.64  # N; 80% of the 0.8 N ceiling. Share of steps above it = how close to the limit.
+THRUST_SAT = 0.79  # N; at or above this the command is effectively at the 0.8 N ceiling.
+THRUST_PCTS = (50, 90, 99)  # the percentiles of the commanded thrust that are reported
 
+THRUST_FIELDS = (
+    "thrust_cmd_max", "thrust_cmd_mean", "thrust_p50", "thrust_p90", "thrust_p99",
+    "thrust_above_hi_pct", "thrust_sat_pct", "thrust_sat_run_max_ms",
+)
 FIELDS = (
     "scenario", "delay", "k_end", "T_end", "t_end_mode", "n",
     "laps", "lap_rate", "ci_low", "ci_high",
     "lap_time_mean_s", "lap_time_std_s", "lap_time_min_s", "lap_time_max_s",
     "gates_mean", "causes", "n_distinct",
-    # thrust the policy ASKS for (the mapped command, before k(t) and before the clip), so it is
-    # comparable with the MPC's `thrust_cmd_*` of round 3/4 and with the 0.8 N ceiling.
-    "thrust_cmd_max", "thrust_cmd_mean", "thrust_above_hi_pct", "thrust_hi_N",
+    # thrust the controller ASKS for (the command, before k(t) and before the clip), so it is
+    # comparable between the policy and the MPC and against the 0.8 N ceiling. See the docstring:
+    # the max does not separate the controllers, the distribution and the dwell at the ceiling do.
+    *THRUST_FIELDS, "thrust_hi_N", "thrust_sat_N",
 )
-EPISODE_THRUST_FIELDS = ("n_cmd_steps", "thrust_cmd_max", "thrust_cmd_mean", "thrust_above_hi_pct")
+EPISODE_THRUST_FIELDS = ("n_cmd_steps", *THRUST_FIELDS)
 
 
-def thrust_metrics(thrust: Any) -> dict[str, Any]:
+def max_true_run(mask: Any) -> int:
+    """Length of the longest run of consecutive True values in a boolean sequence."""
+    m = np.concatenate(([False], np.asarray(mask, dtype=bool).ravel(), [False]))
+    edges = np.flatnonzero(m[1:] != m[:-1])
+    return int((edges[1::2] - edges[0::2]).max()) if edges.size else 0
+
+
+def thrust_metrics(thrust: Any, freq: float = FREQ) -> dict[str, Any]:
     """One episode's thrust demand from its sequence of COMMANDED total thrusts (N).
 
     The same definition is used for the policy (the mapped action, before `k(t)` and before the
     clip) and for the MPC (`round3.recording_factory`'s commands), so the two columns compare.
+    `thrust_sat_run_max_ms` is the longest uninterrupted stretch at or above `THRUST_SAT`, which
+    is the one metric that says whether the controller has any instantaneous reserve left.
     """
     a = np.asarray(thrust, dtype=np.float64).ravel()
     if a.size == 0:
         nan = float("nan")
-        return {"n_cmd_steps": 0, "thrust_cmd_max": nan, "thrust_cmd_mean": nan,
-                "thrust_above_hi_pct": nan}
+        return {"n_cmd_steps": 0, **{f: nan for f in THRUST_FIELDS}}
+    p50, p90, p99 = (float(x) for x in np.percentile(a, THRUST_PCTS))
+    sat = a >= THRUST_SAT
     return {
         "n_cmd_steps": int(a.size),
         "thrust_cmd_max": float(a.max()),
         "thrust_cmd_mean": float(a.mean()),
+        "thrust_p50": p50, "thrust_p90": p90, "thrust_p99": p99,
         "thrust_above_hi_pct": float(100.0 * (a > THRUST_HI).mean()),
+        "thrust_sat_pct": float(100.0 * sat.mean()),
+        "thrust_sat_run_max_ms": 1000.0 * max_true_run(sat) / float(freq),
     }
 
 
@@ -124,8 +162,13 @@ def rollout(
     device: str = "cpu",
     max_steps: int = MAX_STEPS,
     check_distinct: bool = True,
+    traces: list[Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run one episode per world under a fixed `(delay, k_end, T_end)` and return the episodes."""
+    """Run one episode per world under a fixed `(delay, k_end, T_end)` and return the episodes.
+
+    `traces`, if given, is appended one commanded-thrust array per world, in world order: the raw
+    steps the pooled thrust percentiles of `summarize` need.
+    """
     import torch
 
     from rl.env import CAUSE_NAMES, make_train_env, map_action
@@ -186,6 +229,10 @@ def rollout(
     finally:
         env.close()
 
+    if traces is not None:
+        for w in range(num_envs):
+            col = thrust_trace[:, w]
+            traces.append(col[~np.isnan(col)].copy())
     missing = [w for w, r in enumerate(out) if r is None]
     if missing:
         raise RuntimeError(f"{len(missing)} worlds did not finish an episode in {max_steps} steps")
@@ -198,8 +245,14 @@ def rollout(
     return rows
 
 
-def summarize(rows: list[dict[str, Any]], **meta: Any) -> dict[str, Any]:
-    """Aggregate one scenario's episodes: lap rate with a Wilson CI, lap time, causes."""
+def summarize(
+    rows: list[dict[str, Any]], traces: list[Any] | None = None, **meta: Any
+) -> dict[str, Any]:
+    """Aggregate one scenario's episodes: lap rate with a Wilson CI, lap time, causes.
+
+    `traces` are the episodes' raw commanded-thrust sequences, in any order. They are only needed
+    for the pooled thrust percentiles; without them those three columns are NaN.
+    """
     n = len(rows)
     laps = [r for r in rows if r["success"]]
     t = np.array([r["time_s"] for r in laps], dtype=float)
@@ -226,32 +279,66 @@ def summarize(rows: list[dict[str, Any]], **meta: Any) -> dict[str, Any]:
         # out the same, which is either a wiring bug (`rollout`'s check_distinct) or a scenario
         # in which every trial really does fail the same way. The column makes it visible.
         "n_distinct": len({(float(r["steps"]), float(r["n_gates"])) for r in rows}),
-        **thrust_summary(rows),
+        **thrust_summary(rows, traces),
     }
 
 
-def thrust_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _column(rows: list[dict[str, Any]], name: str) -> Any:
+    """A per-episode thrust column as a float array, or None if any episode lacks it."""
+    vals = [r.get(name) for r in rows]
+    if any(v is None or v == "" for v in vals):
+        return None
+    return np.array([float(v) for v in vals], dtype=float)
+
+
+def thrust_summary(
+    rows: list[dict[str, Any]], traces: list[Any] | None = None
+) -> dict[str, Any]:
     """Thrust demand over a scenario's episodes (NaN when the episodes carry no thrust columns).
 
-    `thrust_cmd_max` is the worst single step of any episode, `thrust_cmd_mean` and
-    `thrust_above_hi_pct` are weighted by the number of commanded steps, so a long episode counts
-    for more than a short one (the alternative - a mean of per-episode means - would let a
-    two-step crash weigh as much as a full lap).
+    How each column aggregates, and why:
+
+    * `thrust_cmd_max` and `thrust_sat_run_max_ms` are the worst over the episodes: the longest
+      saturated stretch of the cell is the longest one any single episode had;
+    * `thrust_cmd_mean`, `thrust_above_hi_pct` and `thrust_sat_pct` are weighted by the number of
+      commanded steps, so a long episode counts for more than a short one (the alternative - a
+      mean of per-episode means - would let a two-step crash weigh as much as a full lap);
+    * `thrust_p50/p90/p99` are computed over the POOLED steps of all episodes, which needs
+      `traces`. Averaging per-episode percentiles would not be a percentile of anything, so
+      without the traces these three are NaN rather than approximated.
     """
     nan = float("nan")
     have = [r for r in rows if r.get("n_cmd_steps") not in (None, "")]
+    bounds = {"thrust_hi_N": THRUST_HI, "thrust_sat_N": THRUST_SAT}
+    pooled = {"thrust_p50": nan, "thrust_p90": nan, "thrust_p99": nan}
+    if traces:
+        flat = np.concatenate([np.asarray(t, dtype=np.float64).ravel() for t in traces])
+        if flat.size:
+            p = np.percentile(flat, THRUST_PCTS)
+            pooled = {f"thrust_p{q}": float(v) for q, v in zip(THRUST_PCTS, p)}
     if not have:
-        return {"thrust_cmd_max": nan, "thrust_cmd_mean": nan, "thrust_above_hi_pct": nan,
-                "thrust_hi_N": THRUST_HI}
-    steps = np.array([float(r["n_cmd_steps"]) for r in have])
-    mean = np.array([float(r["thrust_cmd_mean"]) for r in have])
-    hi = np.array([float(r["thrust_above_hi_pct"]) for r in have])
-    total = float(steps.sum())
+        return {**{f: nan for f in THRUST_FIELDS}, **pooled, **bounds}
+    steps = _column(have, "n_cmd_steps")
+    total = float(steps.sum()) if steps is not None else 0.0
+
+    def weighted(name: str) -> float:
+        col = _column(have, name)
+        if col is None or not total:
+            return nan
+        return float((col * steps).sum() / total)
+
+    def worst(name: str) -> float:
+        col = _column(have, name)
+        return nan if col is None else float(col.max())
+
     return {
-        "thrust_cmd_max": float(max(float(r["thrust_cmd_max"]) for r in have)),
-        "thrust_cmd_mean": float((mean * steps).sum() / total) if total else nan,
-        "thrust_above_hi_pct": float((hi * steps).sum() / total) if total else nan,
-        "thrust_hi_N": THRUST_HI,
+        "thrust_cmd_max": worst("thrust_cmd_max"),
+        "thrust_cmd_mean": weighted("thrust_cmd_mean"),
+        "thrust_above_hi_pct": weighted("thrust_above_hi_pct"),
+        "thrust_sat_pct": weighted("thrust_sat_pct"),
+        "thrust_sat_run_max_ms": worst("thrust_sat_run_max_ms"),
+        **pooled,
+        **bounds,
     }
 
 
@@ -323,11 +410,12 @@ def run(
     episodes: list[dict[str, Any]] = []
     for i, sc in enumerate(plan, 1):
         print(f"[{i}/{len(plan)}] {sc['scenario']}", flush=True)
+        traces: list[Any] = []
         rows = rollout(
             ckpt, num_envs=num_envs, delay=sc["delay"], k_end=sc["k_end"], T_end=sc["T_end"],
-            config=config, seed=seed, device=device,
+            config=config, seed=seed, device=device, traces=traces,
         )
-        s = summarize(rows, **sc)
+        s = summarize(rows, traces, **sc)
         summaries.append(s)
         episodes.extend({**sc, **r} for r in rows)
         print(
@@ -355,7 +443,11 @@ def run(
 
 
 def resummarize(out_dir: str) -> Path:
-    """Rebuild `scenarios.csv` from `episodes.csv`, without re-running anything."""
+    """Rebuild `scenarios.csv` from `episodes.csv`, without re-running anything.
+
+    `episodes.csv` holds per-episode thrust columns, not the raw steps, so the three pooled
+    percentile columns come back as NaN here; everything else is rebuilt exactly.
+    """
     out = Path(out_dir)
     rows = list(csv.DictReader((out / "episodes.csv").open()))
     order: list[tuple] = []

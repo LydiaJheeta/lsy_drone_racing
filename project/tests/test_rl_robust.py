@@ -12,9 +12,11 @@ from rl.robust import (
     MPC_K_ENDS,
     T_END_LAP,
     T_END_MPC,
+    THRUST_HI,
+    THRUST_SAT,
+    max_true_run,
     mpc_grid_scenarios,
     scenarios,
-    THRUST_HI,
     summarize,
     thrust_metrics,
     wilson,
@@ -124,10 +126,44 @@ def test_thrust_metrics_count_the_steps_above_the_threshold():
     assert THRUST_HI == 0.64
 
 
+def test_thrust_metrics_report_the_percentiles_of_the_demand():
+    """p50/p90/p99 of 0.00..0.99 are numpy's linear-interpolation percentiles."""
+    m = thrust_metrics([i / 100 for i in range(100)])
+    assert m["thrust_p50"] == pytest.approx(0.495)
+    assert m["thrust_p90"] == pytest.approx(0.891)
+    assert m["thrust_p99"] == pytest.approx(0.9801)
+
+
+def test_thrust_metrics_count_saturation_at_or_above_the_ceiling():
+    """`thrust_sat_pct` is >= 0.79, so 0.79 itself counts and 0.789 does not."""
+    assert THRUST_SAT == 0.79
+    m = thrust_metrics([0.789, 0.79, 0.80, 0.50])
+    assert m["thrust_sat_pct"] == pytest.approx(50.0)
+
+
+def test_the_longest_saturated_stretch_is_in_milliseconds():
+    """Three consecutive saturated steps at 50 Hz are 60 ms; the gap must break the run."""
+    m = thrust_metrics([0.8, 0.8, 0.3, 0.8, 0.8, 0.8, 0.3], freq=50.0)
+    assert m["thrust_sat_run_max_ms"] == pytest.approx(60.0)
+    assert thrust_metrics([0.3] * 10)["thrust_sat_run_max_ms"] == 0.0
+    # the whole episode saturated: 4 steps at 50 Hz = 80 ms
+    assert thrust_metrics([0.8] * 4)["thrust_sat_run_max_ms"] == pytest.approx(80.0)
+
+
+def test_max_true_run_handles_the_edges():
+    assert max_true_run([]) == 0
+    assert max_true_run([False, False]) == 0
+    assert max_true_run([True]) == 1
+    assert max_true_run([True, True, False, True]) == 2
+    assert max_true_run([False, True, True, True]) == 3, "a run that ends at the last element"
+
+
 def test_thrust_metrics_of_an_empty_episode_are_not_a_number():
     m = thrust_metrics([])
     assert m["n_cmd_steps"] == 0
-    assert math.isnan(m["thrust_cmd_max"]) and math.isnan(m["thrust_above_hi_pct"])
+    for col in ("thrust_cmd_max", "thrust_above_hi_pct", "thrust_p90", "thrust_sat_pct",
+                "thrust_sat_run_max_ms"):
+        assert math.isnan(m[col]), col
 
 
 def test_the_scenario_thrust_summary_is_weighted_by_commanded_steps():
@@ -140,7 +176,39 @@ def test_the_scenario_thrust_summary_is_weighted_by_commanded_steps():
     assert s["thrust_cmd_max"] == pytest.approx(0.7)
     assert s["thrust_cmd_mean"] == pytest.approx((0.7 * 300 + 0.1 * 2) / 302)
     assert s["thrust_above_hi_pct"] == pytest.approx(100.0 * 300 / 302)
-    assert s["thrust_hi_N"] == THRUST_HI
+    assert s["thrust_hi_N"] == THRUST_HI and s["thrust_sat_N"] == THRUST_SAT
+
+
+def test_the_longest_saturated_stretch_of_a_cell_is_the_worst_episode():
+    """The dwell at the ceiling is a per-episode quantity: the cell takes the maximum."""
+    rows = [
+        {**_ep(True, 6.0), **thrust_metrics([0.8, 0.8, 0.3] * 100)},  # runs of 2 steps
+        {**_ep(True, 6.0), **thrust_metrics([0.8] * 5 + [0.3] * 295)},  # one run of 5
+    ]
+    s = summarize(rows, scenario="x")
+    assert s["thrust_sat_run_max_ms"] == pytest.approx(100.0)  # 5 steps at 50 Hz
+
+
+def test_the_cell_percentiles_are_pooled_over_the_steps_not_averaged():
+    """A 300-step episode at 0.7 and a 2-step one at 0.1 have a pooled p50 of 0.7."""
+    traces = [[0.7] * 300, [0.1, 0.1]]
+    rows = [
+        {**_ep(True, 6.0), **thrust_metrics(traces[0])},
+        {**_ep(False, 0.04, 0, "gate"), **thrust_metrics(traces[1])},
+    ]
+    s = summarize(rows, traces, scenario="x")
+    assert s["thrust_p50"] == pytest.approx(0.7)
+    assert s["thrust_p99"] == pytest.approx(0.7)
+    # the average of the two per-episode p50s would be 0.4, which is nobody's percentile
+    assert s["thrust_p50"] != pytest.approx(0.4)
+
+
+def test_without_the_traces_the_percentile_columns_are_not_a_number():
+    """`resummarize` rebuilds from a CSV, which has no raw steps: NaN, not an approximation."""
+    rows = [{**_ep(True, 6.0), **thrust_metrics([0.7] * 300)}]
+    s = summarize(rows, scenario="x")
+    assert math.isnan(s["thrust_p50"]) and math.isnan(s["thrust_p90"])
+    assert s["thrust_cmd_mean"] == pytest.approx(0.7), "the weighted columns still work"
 
 
 def test_a_scenario_without_thrust_columns_still_summarizes():
@@ -148,4 +216,14 @@ def test_a_scenario_without_thrust_columns_still_summarizes():
     s = summarize([_ep(True), _ep(False, 1.0, 2, "gate")], scenario="x", delay=0, k_end=1.0,
                   T_end=5.3, t_end_mode="lap")
     assert math.isnan(s["thrust_cmd_max"]) and math.isnan(s["thrust_cmd_mean"])
+    assert math.isnan(s["thrust_sat_pct"]) and math.isnan(s["thrust_sat_run_max_ms"])
     assert s["laps"] == 1 and set(FIELDS) <= set(s), "every CSV column must be produced"
+
+
+def test_a_scenario_with_only_some_thrust_columns_does_not_mix_definitions():
+    """An episode row from an older CSV lacks the new columns: that column must be NaN, not 0."""
+    old = {**_ep(True, 6.0), "n_cmd_steps": 300, "thrust_cmd_max": 0.79,
+           "thrust_cmd_mean": 0.49, "thrust_above_hi_pct": 34.6}
+    s = summarize([old], scenario="x")
+    assert s["thrust_cmd_mean"] == pytest.approx(0.49)
+    assert math.isnan(s["thrust_sat_pct"]) and math.isnan(s["thrust_sat_run_max_ms"])
